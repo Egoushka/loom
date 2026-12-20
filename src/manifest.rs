@@ -48,6 +48,8 @@ pub struct Action {
     #[serde(default)]
     pub environment: BTreeMap<String, EnvironmentBinding>,
     #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
     pub timeout_seconds: Option<u64>,
 }
 
@@ -186,6 +188,70 @@ fn validate_action(
             ))
         })?;
     }
+    let mut dependencies = BTreeSet::new();
+    for dependency in &action.depends_on {
+        if !valid_action_name(dependency) {
+            return Err(Error::Manifest(format!(
+                "action {} depends on invalid action name {dependency:?}",
+                action.name
+            )));
+        }
+        if dependency == &action.name {
+            return Err(Error::Manifest(format!(
+                "action {} may not depend on itself",
+                action.name
+            )));
+        }
+        if !dependencies.insert(dependency.as_str()) {
+            return Err(Error::Manifest(format!(
+                "action {} lists duplicate dependency {dependency:?}",
+                action.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_dependency_graph(actions: &[Action]) -> Result<()> {
+    let names: BTreeSet<&str> = actions.iter().map(|action| action.name.as_str()).collect();
+    for action in actions {
+        for dependency in &action.depends_on {
+            if !names.contains(dependency.as_str()) {
+                return Err(Error::Manifest(format!(
+                    "action {} depends on undefined action {dependency:?}",
+                    action.name
+                )));
+            }
+        }
+    }
+    fn visit<'a>(
+        name: &'a str,
+        actions: &'a [Action],
+        visiting: &mut BTreeSet<&'a str>,
+        done: &mut BTreeSet<&'a str>,
+    ) -> Result<()> {
+        if done.contains(name) {
+            return Ok(());
+        }
+        if !visiting.insert(name) {
+            return Err(Error::Manifest(
+                "action dependency graph contains a cycle".into(),
+            ));
+        }
+        if let Some(action) = actions.iter().find(|action| action.name == name) {
+            for dependency in &action.depends_on {
+                visit(dependency, actions, visiting, done)?;
+            }
+        }
+        visiting.remove(name);
+        done.insert(name);
+        Ok(())
+    }
+    let mut visiting = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    for action in actions {
+        visit(&action.name, actions, &mut visiting, &mut done)?;
+    }
     Ok(())
 }
 
@@ -249,6 +315,7 @@ impl Manifest {
         for action in &doc.actions {
             validate_action(action, &doc.capabilities, &mut seen)?;
         }
+        validate_dependency_graph(&doc.actions)?;
         let digest = manifest_digest(&raw)?;
         doc.actions.shrink_to_fit();
         Ok(Self {

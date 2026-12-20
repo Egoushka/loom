@@ -3,9 +3,9 @@
 //! JSON-Lines protocol.
 
 use crate::error::{Error, Result};
-use crate::ops::{self, GrantResponse, PlanView, ProofView, RequirementView};
+use crate::ops::{self, GrantResponse, GraphView, PlanView, ProofView, RequirementView};
 use crate::proof::VerifiedProof;
-use crate::workbench::{RunOptions, RunSummary, Workbench};
+use crate::workbench::{GraphRunSummary, RunOptions, RunSummary, Workbench};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ impl LocalClient {
 
     fn call(&mut self, op: &str, params: Value) -> Result<Value> {
         match op {
-            "plan" | "requires" => {
+            "plan" | "graph" | "requires" => {
                 ops::dispatch_read_only(&self.manifest, &self.workspace, op, params)
             }
             _ => ops::dispatch(self.workbench_mut()?, op, params),
@@ -102,6 +102,10 @@ impl Client {
         decode(self.call("plan", json!({ "action": action }))?)
     }
 
+    pub fn graph(&mut self, action: &str) -> Result<GraphView> {
+        decode(self.call("graph", json!({ "action": action }))?)
+    }
+
     pub fn requires(&mut self, action: &str) -> Result<Vec<RequirementView>> {
         decode(self.call("requires", json!({ "action": action }))?)
     }
@@ -110,7 +114,7 @@ impl Client {
         decode(self.call("grant", json!({ "action": action }))?)
     }
 
-    pub fn run(&mut self, action: &str, options: &RunOptions) -> Result<RunSummary> {
+    fn run_params(action: &str, options: &RunOptions) -> Value {
         let mut params = json!({
             "action": action,
             "sandbox": options.sandbox.as_str(),
@@ -123,7 +127,15 @@ impl Client {
         if let Some(job_id) = &options.job_id {
             params["jobId"] = json!(job_id);
         }
-        decode(self.call("run", params)?)
+        params
+    }
+
+    pub fn run(&mut self, action: &str, options: &RunOptions) -> Result<RunSummary> {
+        decode(self.call("run", Self::run_params(action, options))?)
+    }
+
+    pub fn run_graph(&mut self, action: &str, options: &RunOptions) -> Result<GraphRunSummary> {
+        decode(self.call("run", Self::run_params(action, options))?)
     }
 
     pub fn proof(&mut self, action: &str) -> Result<ProofView> {

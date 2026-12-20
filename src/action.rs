@@ -20,7 +20,7 @@ pub fn key_fields(manifest: &Manifest, action: &Action, tree: &str) -> Value {
     outputs.sort();
     let mut toolchain = action.toolchain.clone();
     toolchain.sort();
-    json!({
+    let mut fields = json!({
         "action": action.name,
         "command": action.command,
         "cwd": action.cwd.as_deref().unwrap_or("."),
@@ -30,7 +30,13 @@ pub fn key_fields(manifest: &Manifest, action: &Action, tree: &str) -> Value {
         "repository": manifest.id,
         "toolchain": toolchain,
         "tree": tree,
-    })
+    });
+    if !action.depends_on.is_empty() {
+        let mut sorted = action.depends_on.clone();
+        sorted.sort();
+        fields["dependsOn"] = json!(sorted);
+    }
+    fields
 }
 
 pub fn action_key(fields: &Value) -> Result<String> {

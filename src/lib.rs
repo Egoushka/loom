@@ -12,6 +12,7 @@ pub mod cli;
 pub mod client;
 pub mod console;
 pub mod error;
+pub mod graph;
 pub mod manifest;
 pub mod ops;
 pub mod proof;

@@ -4,7 +4,7 @@ use crate::console;
 use crate::error::{Error, Result};
 use crate::ops::{GrantResponse, PlanView, ProofView, RequirementView};
 use crate::proof::VerifiedProof;
-use crate::workbench::{CacheState, RunOptions, RunSummary, Workbench};
+use crate::workbench::{CacheState, GraphRunSummary, RunOptions, RunSummary, Workbench};
 use serde_json::Value;
 use std::env;
 use std::io::{self, Write};
@@ -22,6 +22,7 @@ commands:
   init                         initialize state and print identity
   status                       show kernel, manifest, grants, jobs, and proofs
   plan ACTION [--json]         show input tree, action key, and requirements
+  graph ACTION [--json]        show dependency graph, per-node keys, and digest
   requires ACTION [--json]     list capability requests for an action
   grant ACTION [--json]        provision missing grants for an action
   run ACTION [options]         run an action with content cache and proof
@@ -299,6 +300,9 @@ fn write_plan(out: &mut dyn Write, plan: &PlanView) -> Result<()> {
         "cache: {}",
         if plan.cache { "content" } else { "none" }
     )?;
+    if !plan.depends_on.is_empty() {
+        writeln!(out, "depends on: {}", plan.depends_on.join(", "))?;
+    }
     writeln!(out, "proof: {}", plan.proof)?;
     if plan.requires.is_empty() {
         writeln!(out, "requires: none")?;
@@ -306,6 +310,44 @@ fn write_plan(out: &mut dyn Write, plan: &PlanView) -> Result<()> {
         for requirement in &plan.requires {
             writeln!(out, "requires: {}", format_request(requirement))?;
         }
+    }
+    Ok(())
+}
+
+fn command_graph(
+    resolved: &Resolved,
+    action: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    let mut client = connect(resolved);
+    let graph = client.graph(action)?;
+    if json {
+        print_json(out, &graph)?;
+    } else {
+        writeln!(out, "action: {}", graph.action)?;
+        writeln!(out, "graph digest: {}", graph.digest)?;
+        for node in &graph.nodes {
+            writeln!(out, "node: {} ({})", node.action, node.key)?;
+            if !node.depends_on.is_empty() {
+                writeln!(out, "  depends on: {}", node.depends_on.join(", "))?;
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn write_graph_summary(out: &mut dyn Write, summary: &GraphRunSummary) -> Result<()> {
+    writeln!(out, "graph: {}", summary.action)?;
+    writeln!(out, "graph digest: {}", summary.graph_digest)?;
+    for (index, node) in summary.nodes.iter().enumerate() {
+        if index > 0 {
+            writeln!(out)?;
+        }
+        write_summary(out, node)?;
+    }
+    if let Some(failed) = &summary.failed {
+        writeln!(out, "graph failed at: {failed}")?;
     }
     Ok(())
 }
@@ -359,6 +401,16 @@ fn command_run(resolved: &Resolved, run: &RunArgs, out: &mut dyn Write) -> Resul
         grant: run.grant,
         job_id: run.job_id.clone(),
     };
+    let graph = client.graph(&run.action)?;
+    if graph.nodes.len() > 1 {
+        let summary = client.run_graph(&run.action, &options)?;
+        if run.json {
+            print_json(out, &summary)?;
+        } else {
+            write_graph_summary(out, &summary)?;
+        }
+        return Ok(if summary.ok { 0 } else { 1 });
+    }
     let summary = client.run(&run.action, &options)?;
     if run.json {
         print_json(out, &summary)?;
@@ -497,6 +549,7 @@ fn execute_inner(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i
                 Command::Init { json } => command_init(&resolved, *json, out),
                 Command::Status { json } => command_status(&resolved, *json, out),
                 Command::Plan { action, json } => command_plan(&resolved, action, *json, out),
+                Command::Graph { action, json } => command_graph(&resolved, action, *json, out),
                 Command::Requires { action, json } => {
                     command_requires(&resolved, action, *json, out)
                 }

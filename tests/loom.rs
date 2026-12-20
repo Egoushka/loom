@@ -1011,3 +1011,208 @@ fn cli_and_console_cover_plan_grant_run_cache_proof_and_verify() {
     assert!(stdout.contains("grants: 2 active"), "{stdout}");
     assert!(stderr.is_empty(), "{stderr}");
 }
+
+#[test]
+fn dependency_graph_validates_and_plans_dependencies_first() {
+    let dir = tempdir().unwrap();
+    let document = manifest(
+        json!([
+            {
+                "name": "finish",
+                "command": ["sh", "-c", "mkdir -p dist && cat out/gen.txt > dist/final.txt"],
+                "inputs": ["out/**"],
+                "outputs": ["dist/**"],
+                "purity": "pure",
+                "cache": "content",
+                "proof": "required",
+                "requires": ["ws.read", "ws.exec"],
+                "dependsOn": ["prepare"]
+            },
+            {
+                "name": "prepare",
+                "command": ["sh", "-c", "mkdir -p out && cat src/a.txt > out/gen.txt"],
+                "inputs": ["src/**"],
+                "outputs": ["out/**"],
+                "purity": "pure",
+                "cache": "content",
+                "proof": "required",
+                "requires": ["ws.read", "ws.exec"]
+            }
+        ]),
+        read_exec_capabilities(),
+    );
+    let (mut workbench, repo) = open_workbench(dir.path(), &document);
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+
+    let graph = workbench.plan_graph("finish").unwrap();
+    assert_eq!(graph.root, "finish");
+    let order: Vec<&str> = graph
+        .nodes
+        .iter()
+        .map(|node| node.action.name.as_str())
+        .collect();
+    assert_eq!(order, ["prepare", "finish"]);
+    assert_eq!(
+        graph.nodes[0].key,
+        "sha256:a83c19a2683cbc63c75ae82386ac8f083d37b69f7ca746f39af97755db5535c8"
+    );
+    assert_eq!(graph.nodes[1].key_fields["dependsOn"], json!(["prepare"]));
+    let graph_digest_before = graph.digest.clone();
+
+    // Running the graph produces inputs consumed by the dependent action and
+    // re-plans it so its key covers the generated file tree.
+    let first = workbench
+        .run_graph(
+            "finish",
+            RunOptions {
+                grant: true,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(first.ok);
+    assert_eq!(first.failed, None);
+    assert_eq!(
+        first
+            .nodes
+            .iter()
+            .map(|node| node.action.as_str())
+            .collect::<Vec<_>>(),
+        ["prepare", "finish"]
+    );
+    assert_eq!(
+        first.nodes[1].action_key,
+        "sha256:982012cbcae07720daec81f5f04d9b9ee600118506155c4859723f6a50b3333d"
+    );
+    assert_eq!(
+        first.nodes[1].input_tree,
+        "sha256:5cff1f9a263e6f8037387438c9f063272fd90892ed5160a88c9231681d45711e"
+    );
+    assert_ne!(first.graph_digest, graph_digest_before);
+    assert_eq!(
+        fs::read_to_string(repo.join("dist/final.txt")).unwrap(),
+        "hello\n"
+    );
+    for node in &first.nodes {
+        let proof = node.proof.as_ref().unwrap();
+        let verified = workbench.verify_record(&proof.record).unwrap();
+        assert!(verified.body.ok);
+        assert_eq!(verified.body.action_key, node.action_key);
+    }
+
+    // Planning after execution includes the generated tree and matches the
+    // executed graph digest; a second run is fully cached.
+    let graph_after = workbench.plan_graph("finish").unwrap();
+    assert_eq!(graph_after.digest, first.graph_digest);
+    assert_eq!(graph_after.nodes[1].key, first.nodes[1].action_key);
+    let jobs_after_first = workbench.kernel().jobs().len();
+    fs::remove_dir_all(repo.join("out")).unwrap();
+    fs::remove_dir_all(repo.join("dist")).unwrap();
+    let second = workbench
+        .run_graph("finish", RunOptions::default())
+        .unwrap();
+    assert!(second.ok);
+    assert_eq!(second.graph_digest, first.graph_digest);
+    assert!(second
+        .nodes
+        .iter()
+        .all(|node| node.cache == CacheState::Hit));
+    assert_eq!(workbench.kernel().jobs().len(), jobs_after_first);
+    assert_eq!(
+        fs::read_to_string(repo.join("dist/final.txt")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[test]
+fn dependency_graph_stops_at_first_failed_node() {
+    let dir = tempdir().unwrap();
+    let document = manifest(
+        json!([
+            {
+                "name": "finish",
+                "command": ["sh", "-c", "mkdir -p dist && printf should-not-run > dist/final.txt"],
+                "inputs": ["src/**"],
+                "outputs": ["dist/**"],
+                "purity": "pure",
+                "cache": "content",
+                "proof": "required",
+                "requires": ["ws.read", "ws.exec"],
+                "dependsOn": ["prepare"]
+            },
+            {
+                "name": "prepare",
+                "command": ["sh", "-c", "exit 9"],
+                "inputs": ["src/**"],
+                "outputs": ["out/**"],
+                "purity": "pure",
+                "cache": "content",
+                "proof": "required",
+                "requires": ["ws.read", "ws.exec"]
+            }
+        ]),
+        read_exec_capabilities(),
+    );
+    let (mut workbench, repo) = open_workbench(dir.path(), &document);
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    let result = workbench
+        .run_graph(
+            "finish",
+            RunOptions {
+                grant: true,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(!result.ok);
+    assert_eq!(result.failed.as_deref(), Some("prepare"));
+    assert_eq!(result.nodes.len(), 1);
+    assert_eq!(result.nodes[0].action, "prepare");
+    assert!(!result.nodes[0].ok);
+    assert!(!repo.join("dist/final.txt").exists());
+    assert_eq!(workbench.kernel().jobs().len(), 1);
+}
+
+#[test]
+fn dependency_graph_rejects_invalid_edges() {
+    let base = |dependencies: Value| {
+        manifest(
+            json!([
+                {
+                    "name": "one",
+                    "command": ["true"],
+                    "purity": "pure",
+                    "dependsOn": dependencies
+                },
+                {
+                    "name": "two",
+                    "command": ["true"],
+                    "purity": "pure"
+                }
+            ]),
+            json!({}),
+        )
+    };
+    for bad in [
+        json!(["missing"]),
+        json!(["one"]),
+        json!(["two", "two"]),
+        json!(["../two"]),
+    ] {
+        let document = base(bad.clone());
+        let error = Manifest::parse(&serde_json::to_string(&document).unwrap()).unwrap_err();
+        assert!(
+            error.to_string().contains("depends") || error.to_string().contains("depend"),
+            "{bad}: {error}"
+        );
+    }
+    let cycle = manifest(
+        json!([
+            { "name": "one", "command": ["true"], "purity": "pure", "dependsOn": ["two"] },
+            { "name": "two", "command": ["true"], "purity": "pure", "dependsOn": ["one"] }
+        ]),
+        json!({}),
+    );
+    let error = Manifest::parse(&serde_json::to_string(&cycle).unwrap()).unwrap_err();
+    assert!(error.to_string().contains("cycle"), "{error}");
+}

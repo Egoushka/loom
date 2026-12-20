@@ -46,7 +46,28 @@ pub struct PlanView {
     pub purity: String,
     pub cache: bool,
     pub proof: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     pub requires: Vec<RequirementView>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphNodeView {
+    pub action: String,
+    pub key: String,
+    pub tree: String,
+    pub depends_on: Vec<String>,
+    pub cache: bool,
+    pub proof: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphView {
+    pub action: String,
+    pub digest: String,
+    pub nodes: Vec<GraphNodeView>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -140,6 +161,7 @@ fn plan_view(manifest: &Manifest, action_name: &str, workspace: &Path) -> Result
     let inputs = plan.action.inputs.clone();
     let outputs = plan.action.outputs.clone();
     let purity = plan.action.purity.clone();
+    let depends_on = plan.action.depends_on.clone();
     Ok(PlanView {
         action: plan.action.name,
         summary,
@@ -152,7 +174,34 @@ fn plan_view(manifest: &Manifest, action_name: &str, workspace: &Path) -> Result
         purity,
         cache,
         proof,
+        depends_on,
         requires,
+    })
+}
+
+fn graph_view(manifest: &Manifest, action_name: &str, workspace: &Path) -> Result<GraphView> {
+    let workspace = if workspace.exists() {
+        fs::canonicalize(workspace)?
+    } else {
+        workspace.to_path_buf()
+    };
+    let graph = crate::graph::plan_graph(manifest, action_name, &workspace)?;
+    let nodes = graph
+        .nodes
+        .into_iter()
+        .map(|plan| GraphNodeView {
+            action: plan.action.name.clone(),
+            key: plan.key,
+            tree: plan.tree,
+            depends_on: plan.action.depends_on.clone(),
+            cache: plan.action.effective_cache(),
+            proof: plan.action.effective_proof().to_string(),
+        })
+        .collect();
+    Ok(GraphView {
+        action: graph.root,
+        digest: graph.digest,
+        nodes,
     })
 }
 
@@ -217,6 +266,14 @@ pub fn dispatch(workbench: &mut Workbench, op: &str, params: Value) -> Result<Va
                 workbench.workspace(),
             )?)?)
         }
+        "graph" => {
+            let action = param_str(&params, "action")?;
+            Ok(serde_json::to_value(graph_view(
+                workbench.manifest(),
+                &action,
+                workbench.workspace(),
+            )?)?)
+        }
         "requires" => {
             let action = param_str(&params, "action")?;
             let requires = workbench.manifest().requirements_for(&action)?;
@@ -224,13 +281,22 @@ pub fn dispatch(workbench: &mut Workbench, op: &str, params: Value) -> Result<Va
         }
         "grant" => {
             let action = param_str(&params, "action")?;
-            let created = workbench.grant_action(&action)?;
+            let created = if workbench.action_has_dependencies(&action) {
+                workbench.grant_graph(&action)?
+            } else {
+                workbench.grant_action(&action)?
+            };
             Ok(serde_json::to_value(GrantResponse { action, created })?)
         }
         "run" => {
             let (action, options) = parse_run(&params)?;
-            let summary = workbench.run_action(&action, options)?;
-            Ok(serde_json::to_value(summary)?)
+            if workbench.action_has_dependencies(&action) {
+                let summary = workbench.run_graph(&action, options)?;
+                Ok(serde_json::to_value(summary)?)
+            } else {
+                let summary = workbench.run_action(&action, options)?;
+                Ok(serde_json::to_value(summary)?)
+            }
         }
         "proof" => {
             let action = param_str(&params, "action")?;
@@ -263,6 +329,13 @@ pub fn dispatch_read_only(
             let manifest = Manifest::load(manifest_path)?;
             let action = param_str(&params, "action")?;
             Ok(serde_json::to_value(plan_view(
+                &manifest, &action, workspace,
+            )?)?)
+        }
+        "graph" => {
+            let manifest = Manifest::load(manifest_path)?;
+            let action = param_str(&params, "action")?;
+            Ok(serde_json::to_value(graph_view(
                 &manifest, &action, workspace,
             )?)?)
         }

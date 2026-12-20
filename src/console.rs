@@ -6,6 +6,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 const CONSOLE_HELP: &str = "\
 console commands:
   plan <action> [--json]
+  graph <action> [--json]
   requires <action> [--json]
   grant <action> [--json]
   run <action> [--sandbox MODE] [--grant] [--no-cache] [--json]

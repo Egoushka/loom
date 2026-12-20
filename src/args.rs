@@ -27,6 +27,7 @@ pub enum Command {
     Init { json: bool },
     Status { json: bool },
     Plan { action: String, json: bool },
+    Graph { action: String, json: bool },
     Requires { action: String, json: bool },
     Grant { action: String, json: bool },
     Run(RunArgs),
@@ -266,6 +267,10 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
         "plan" => {
             let (action, json) = single_positional_with_json(rest, "action")?;
             Command::Plan { action, json }
+        }
+        "graph" => {
+            let (action, json) = single_positional_with_json(rest, "action")?;
+            Command::Graph { action, json }
         }
         "requires" => {
             let (action, json) = single_positional_with_json(rest, "action")?;
