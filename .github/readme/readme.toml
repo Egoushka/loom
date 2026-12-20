@@ -1,0 +1,21 @@
+# README system (Egoushka/ci readme-kit): the banner, the promise line and the demo are drawn from this file.
+name = "loom"
+promise = "Loom runs Keel action graphs over the Weft kernel with content caching, signed proofs, a Unix-socket daemon and a minimal work-only appliance."
+kind = "library"
+tags = ["Rust", "CLI", "daemon", "reproducible builds", "appliance"]
+
+[demo]
+title = "plan a Keel action, run it, and verify its signed proof"
+cols = 88
+
+[[demo.step]]
+cmd = "rm -rf /tmp/loom-readme-demo examples/hello/out && cargo run --quiet -- --manifest examples/hello/keel.json --dir /tmp/loom-readme-demo run build --grant --sandbox none"
+
+[[demo.step]]
+cmd = "cat examples/hello/out/hello.txt"
+
+[[demo.step]]
+cmd = "cargo run --quiet -- --manifest examples/hello/keel.json --dir /tmp/loom-readme-demo proof build"
+
+[quickstart]
+image = "rust:1"
