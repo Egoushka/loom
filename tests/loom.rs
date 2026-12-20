@@ -26,9 +26,10 @@ fn manifest(actions: Value, capabilities: Value) -> Value {
     })
 }
 
-fn read_exec_capabilities() -> Value {
+fn workspace_capabilities() -> Value {
     json!({
         "ws.read": { "kind": "fs.read", "scope": "$workspace" },
+        "ws.write": { "kind": "fs.write", "scope": "$workspace" },
         "ws.exec": { "kind": "process.exec", "scope": "$workspace" }
     })
 }
@@ -43,7 +44,7 @@ fn build_action(script: &str) -> Value {
         "purity": "pure",
         "cache": "content",
         "proof": "required",
-        "requires": ["ws.read", "ws.exec"],
+        "requires": ["ws.read", "ws.write", "ws.exec"],
         "toolchain": ["demo@0.1.0"]
     })
 }
@@ -83,13 +84,13 @@ fn environment_secret_refs_resolve_without_entering_keys_or_proofs() {
             "purity": "pure",
             "cache": "content",
             "proof": "required",
-            "requires": ["ws.read", "ws.exec"],
+            "requires": ["ws.read", "ws.write", "ws.exec"],
             "environment": {
                 "PUBLIC": { "value": "public-value" },
                 "TOKEN": { "secret": "demo.token" }
             }
         }]),
-        read_exec_capabilities(),
+        workspace_capabilities(),
     );
     let manifest_path = repo.join("keel.json");
     fs::write(
@@ -271,7 +272,7 @@ fn manifest_validation_rejects_bad_actions() {
         );
     }
     let action = build_action("printf ok");
-    let duplicate = manifest(json!([action.clone(), action]), read_exec_capabilities());
+    let duplicate = manifest(json!([action.clone(), action]), workspace_capabilities());
     assert!(Manifest::parse(&serde_json::to_string(&duplicate).unwrap()).is_err());
 }
 
@@ -282,7 +283,7 @@ fn grants_cache_restore_and_proofs_work_end_to_end() {
         json!([build_action(
             "mkdir -p out && cat src/a.txt > out/result.txt"
         )]),
-        read_exec_capabilities(),
+        workspace_capabilities(),
     );
     let (mut workbench, repo) = open_workbench(dir.path(), &document);
     fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
@@ -291,7 +292,7 @@ fn grants_cache_restore_and_proofs_work_end_to_end() {
         .run_action("build", RunOptions::default())
         .unwrap_err();
     match refused {
-        Error::MissingCapability { missing, .. } => assert_eq!(missing.len(), 2),
+        Error::MissingCapability { missing, .. } => assert_eq!(missing.len(), 3),
         other => panic!("unexpected error: {other}"),
     }
     assert!(workbench.kernel().jobs().is_empty());
@@ -316,11 +317,11 @@ fn grants_cache_restore_and_proofs_work_end_to_end() {
         fs::read_to_string(repo.join("out/result.txt")).unwrap(),
         "hello\n"
     );
-    assert_eq!(workbench.kernel().active_grants().len(), 2);
+    assert_eq!(workbench.kernel().active_grants().len(), 3);
 
     let created = workbench.grant_action("build").unwrap();
     assert!(created.is_empty());
-    assert_eq!(workbench.kernel().active_grants().len(), 2);
+    assert_eq!(workbench.kernel().active_grants().len(), 3);
 
     fs::remove_dir_all(repo.join("out")).unwrap();
     let second = workbench
@@ -364,7 +365,7 @@ fn grants_cache_restore_and_proofs_work_end_to_end() {
 fn failed_proofs_do_not_hide_earlier_cached_outputs() {
     let dir = tempdir().unwrap();
     let script = "if [ -f flag ]; then exit 7; fi; mkdir -p out && printf ok > out/x";
-    let document = manifest(json!([build_action(script)]), read_exec_capabilities());
+    let document = manifest(json!([build_action(script)]), workspace_capabilities());
     let (mut workbench, repo) = open_workbench(dir.path(), &document);
     fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
 
@@ -508,7 +509,7 @@ fn tampered_records_and_output_objects_force_a_rerun_and_repair() {
         json!([build_action(
             "mkdir -p out && cat src/a.txt > out/result.txt"
         )]),
-        read_exec_capabilities(),
+        workspace_capabilities(),
     );
     let (mut workbench, repo) = open_workbench(dir.path(), &document);
     fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
@@ -684,7 +685,7 @@ fn daemon_serves_remote_cli_console_and_refuses_a_second_listener() {
         json!([build_action(
             "mkdir -p out && cat src/a.txt > out/result.txt"
         )]),
-        read_exec_capabilities(),
+        workspace_capabilities(),
     );
     let manifest_path = repo.join("keel.json");
     fs::write(
@@ -723,7 +724,7 @@ fn daemon_serves_remote_cli_console_and_refuses_a_second_listener() {
     assert_eq!(code, 0, "{stderr}");
     let plan: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(plan["action"], "build");
-    assert_eq!(plan["requires"].as_array().unwrap().len(), 2);
+    assert_eq!(plan["requires"].as_array().unwrap().len(), 3);
     assert!(plan["keyFields"].is_object());
     let action_key = plan["key"].as_str().unwrap().to_string();
     assert!(action_key.starts_with("sha256:"));
@@ -732,7 +733,7 @@ fn daemon_serves_remote_cli_console_and_refuses_a_second_listener() {
         run_loom(&["--socket", socket_s, "requires", "build", "--json"], None);
     assert_eq!(code, 0, "{stderr}");
     let requires: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(requires.as_array().unwrap().len(), 2);
+    assert_eq!(requires.as_array().unwrap().len(), 3);
     assert_eq!(requires[0]["alias"], "ws.read");
 
     let (code, _stdout, stderr) = run_loom(&["--socket", socket_s, "run", "build"], None);
@@ -796,7 +797,7 @@ fn daemon_serves_remote_cli_console_and_refuses_a_second_listener() {
 
     let (code, stdout, stderr) = run_loom(&["--socket", socket_s, "status"], None);
     assert_eq!(code, 0, "{stderr}");
-    assert!(stdout.contains("grants: 2 active"), "{stdout}");
+    assert!(stdout.contains("grants: 3 active"), "{stdout}");
     assert!(stdout.contains("proofs: 1"), "{stdout}");
 
     let (code, stdout, stderr) = run_loom(
@@ -805,7 +806,7 @@ fn daemon_serves_remote_cli_console_and_refuses_a_second_listener() {
     );
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("\"actionKey\""), "{stdout}");
-    assert!(stdout.contains("grants: 2 active"), "{stdout}");
+    assert!(stdout.contains("grants: 3 active"), "{stdout}");
     assert!(stderr.is_empty(), "{stderr}");
 
     let (code, _stdout, stderr) = run_loom(
@@ -832,7 +833,7 @@ fn daemon_replaces_stale_socket_and_reloads_manifest() {
     let repo = dir.path().join("repo");
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
-    let document = manifest(json!([build_action("true")]), read_exec_capabilities());
+    let document = manifest(json!([build_action("true")]), workspace_capabilities());
     let manifest_path = repo.join("keel.json");
     fs::write(
         &manifest_path,
@@ -877,7 +878,7 @@ fn cli_and_console_cover_plan_grant_run_cache_proof_and_verify() {
         json!([build_action(
             "mkdir -p out && cat src/a.txt > out/result.txt"
         )]),
-        read_exec_capabilities(),
+        workspace_capabilities(),
     );
     let manifest_path = repo.join("keel.json");
     fs::write(
@@ -904,7 +905,7 @@ fn cli_and_console_cover_plan_grant_run_cache_proof_and_verify() {
     assert_eq!(code, 0, "{stderr}");
     let plan: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(plan["action"], "build");
-    assert_eq!(plan["requires"].as_array().unwrap().len(), 2);
+    assert_eq!(plan["requires"].as_array().unwrap().len(), 3);
     assert!(plan["key"].as_str().unwrap().starts_with("sha256:"));
     assert!(!state.exists());
 
@@ -922,7 +923,7 @@ fn cli_and_console_cover_plan_grant_run_cache_proof_and_verify() {
     );
     assert_eq!(code, 0, "{stderr}");
     let requires: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(requires.as_array().unwrap().len(), 2);
+    assert_eq!(requires.as_array().unwrap().len(), 3);
 
     let (code, _stdout, stderr) = run_loom(
         &["--dir", state_s, "--manifest", manifest_s, "run", "build"],
@@ -993,7 +994,7 @@ fn cli_and_console_cover_plan_grant_run_cache_proof_and_verify() {
     assert_eq!(status["jobs"]["succeeded"], 1);
     assert_eq!(status["jobs"]["failed"], 0);
     assert_eq!(status["proofs"], 1);
-    assert_eq!(status["grants"].as_array().unwrap().len(), 2);
+    assert_eq!(status["grants"].as_array().unwrap().len(), 3);
 
     let (code, stdout, stderr) = run_loom(
         &[
@@ -1036,7 +1037,7 @@ fn cli_and_console_cover_plan_grant_run_cache_proof_and_verify() {
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("\"cache\": \"hit\""), "{stdout}");
     assert!(stdout.contains("\"actionKey\""), "{stdout}");
-    assert!(stdout.contains("grants: 2 active"), "{stdout}");
+    assert!(stdout.contains("grants: 3 active"), "{stdout}");
     assert!(stderr.is_empty(), "{stderr}");
 }
 
@@ -1053,7 +1054,7 @@ fn dependency_graph_validates_and_plans_dependencies_first() {
                 "purity": "pure",
                 "cache": "content",
                 "proof": "required",
-                "requires": ["ws.read", "ws.exec"],
+                "requires": ["ws.read", "ws.write", "ws.exec"],
                 "dependsOn": ["prepare"]
             },
             {
@@ -1064,10 +1065,10 @@ fn dependency_graph_validates_and_plans_dependencies_first() {
                 "purity": "pure",
                 "cache": "content",
                 "proof": "required",
-                "requires": ["ws.read", "ws.exec"]
+                "requires": ["ws.read", "ws.write", "ws.exec"]
             }
         ]),
-        read_exec_capabilities(),
+        workspace_capabilities(),
     );
     let (mut workbench, repo) = open_workbench(dir.path(), &document);
     fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
@@ -1165,7 +1166,7 @@ fn dependency_graph_stops_at_first_failed_node() {
                 "purity": "pure",
                 "cache": "content",
                 "proof": "required",
-                "requires": ["ws.read", "ws.exec"],
+                "requires": ["ws.read", "ws.write", "ws.exec"],
                 "dependsOn": ["prepare"]
             },
             {
@@ -1176,10 +1177,10 @@ fn dependency_graph_stops_at_first_failed_node() {
                 "purity": "pure",
                 "cache": "content",
                 "proof": "required",
-                "requires": ["ws.read", "ws.exec"]
+                "requires": ["ws.read", "ws.write", "ws.exec"]
             }
         ]),
-        read_exec_capabilities(),
+        workspace_capabilities(),
     );
     let (mut workbench, repo) = open_workbench(dir.path(), &document);
     fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
@@ -1255,7 +1256,7 @@ fn daemon_requires_configured_token_and_remote_client_sends_it() {
         json!([build_action(
             "mkdir -p out && cat src/a.txt > out/result.txt"
         )]),
-        read_exec_capabilities(),
+        workspace_capabilities(),
     );
     let manifest_path = repo.join("keel.json");
     fs::write(
@@ -1385,9 +1386,9 @@ fn daemon_status_and_plans_stay_responsive_while_a_run_holds_the_lock() {
             "purity": "effectful",
             "cache": "none",
             "proof": "required",
-            "requires": ["ws.read", "ws.exec"]
+            "requires": ["ws.read", "ws.write", "ws.exec"]
         }]),
-        read_exec_capabilities(),
+        workspace_capabilities(),
     );
     let manifest_path = repo.join("keel.json");
     fs::write(
