@@ -1,7 +1,7 @@
 # Loom
 
-Loom is a console-first work OS shell over the [Weft](../weft) kernel. It turns
-[Keel](../keel) `keel/v1` manifests into reproducible actions: content trees and
+Loom is a console-first work OS shell over the [Weft](https://github.com/Egoushka/weft) kernel. It turns
+[Keel](https://github.com/Egoushka/keel) `keel/v1` manifests into reproducible actions: content trees and
 cache keys, capability-gated Weft jobs, content-addressed outputs, and signed
 proof records.
 
@@ -27,9 +27,10 @@ directory.
 
 ## Build and quickstart
 
-Rust stable; the crate depends on the sibling `../weft` checkout.
+Rust stable; the crate depends on the sibling `../weft` checkout:
 
 ```bash
+git clone https://github.com/Egoushka/weft ../weft
 cargo build --offline
 cargo test --offline
 cargo clippy --offline --all-targets -- -D warnings
