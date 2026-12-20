@@ -90,7 +90,8 @@
         "src/**",
         "tests/**",
         "scripts/**",
-        "examples/**"
+        "examples/**",
+        "appliance/**"
       ],
       "outputs": [],
       "purity": "effectful",

@@ -5,9 +5,9 @@ Loom is a console-first work OS shell over the [Weft](../weft) kernel. It turns
 cache keys, capability-gated Weft jobs, content-addressed outputs, and signed
 proof records.
 
-Loom is not an image or a GUI yet. It is the local runtime layer that proves the
-contract between a manifest, the kernel, and a verdict before a bootable
-console shell is built on top. A local daemon exposes the same operations to
+Loom is not a desktop GUI. It is the runtime layer that proves the contract
+between a manifest, the kernel, and a verdict, plus a minimal work-only
+appliance artifact around it. A local daemon exposes the same operations to
 remote CLI and console clients over a Unix socket.
 
 ## Relationship to Keel and Weft
@@ -64,6 +64,36 @@ $LOOM --socket /tmp/loom-hello.sock run build --grant
 $LOOM --socket /tmp/loom-hello.sock console
 ```
 
+## Work-only appliance
+
+`scripts/build-appliance.sh` builds `target/appliance/initramfs.cpio.gz`: a
+gzip/newc initramfs containing a static no-libc Rust PID 1 at `/init`, a
+static `/usr/bin/workprobe`, the release Loom binary with the dynamic loader
+and libc it needs, `/etc/loom/keel.json`, and `/work/input.txt`. The root and
+archive are deterministic (mtime 0, uid/gid 0). Building needs Rust stable,
+`ldd`, Python 3, and bash; `LOOM_BIN=/path/to/loom` reuses an existing binary.
+
+The init mounts `devtmpfs`, `proc`, and `sysfs`, opens `/dev/console`, runs
+`loom run hello --grant --sandbox auto --json`, verifies the result with
+`loom proof hello --json`, then stays alive as a reaping PID 1. Kernel command
+line options are `weft.halt` (power off after the action) and
+`weft.action=NAME` (default `hello`). Example QEMU boot:
+
+```bash
+qemu-system-x86_64 -m 256M \
+  -kernel /path/to/vmlinuz \
+  -initrd target/appliance/initramfs.cpio.gz \
+  -append "console=ttyS0 weft.halt" \
+  -nographic -no-reboot
+```
+
+Boot requirements are an x86_64 Linux kernel with gzip initramfs, procfs,
+sysfs, and devtmpfs; Landlock ABI 4+ gives the action child filesystem and TCP
+restrictions (older ABIs restrict filesystem only). The host used to build this
+repository has no QEMU or kernel image, so `tests/appliance.rs` verifies the
+static ELF headers, archive structure, packaged manifest, gzip round-trip, and
+SHA-256 sidecar instead of a live boot.
+
 ## CLI
 
 ```
@@ -85,7 +115,8 @@ Global options must precede the command. Defaults:
 | --- | --- |
 | `init [--json]` | Create/open state and print identity, head, manifest |
 | `status [--json]` | Kernel head, event/job counts, grants, leases, proof count |
-| `plan ACTION [--json]` | Input tree digest, action key, key fields, requirements |
+| `plan ACTION [--json]` | Input tree digest, action key, key fields, dependencies, requirements |
+| `graph ACTION [--json]` | Dependency-ordered action nodes, per-node keys, and aggregate graph digest |
 | `requires ACTION [--json]` | List capability aliases and mapped Weft requests |
 | `grant ACTION [--json]` | Provision missing grants for an action |
 | `run ACTION [--json]` | Run one action job; options below |
@@ -170,11 +201,11 @@ Weft's newline-delimited JSON protocol over a Unix domain socket:
 - Response: `{ "id"?: <json>, "ok": true, "result": ... }` or
   `{ "id"?: <json>, "ok": false, "error": { "kind": "...", "message": "..." } }`
 
-Operations are `status`, `plan`, `requires`, `grant`, `run`, `proof`, and
-`verify`. Parameters mirror the CLI (`action`, `record`, and for `run`:
+Operations are `status`, `plan`, `graph`, `requires`, `grant`, `run`, `proof`,
+and `verify`. Parameters mirror the CLI (`action`, `record`, and for `run`:
 `sandbox`, `timeoutMs`, `cache`, `grant`, `jobId`). Responses use the same
 JSON shapes as `--json` commands. On startup the daemon prints one JSON line
-announcing `listening`, `dir`, `workspace`, `manifest`, `protocol`, and
+announcing `listening`, `dir`, `workspace`, `manifest`, `protocol`, `auth`, and
 `operations`.
 
 The socket is created with mode `0600`; any client that can open it has the
@@ -199,12 +230,15 @@ create state, whether direct or remote.
 Implemented: local manifest planning, dependency graph planning and execution,
 capability provisioning and refusal, execution through Weft, declared
 environment and host secret resolution, content caching/restore, signed proof
-records and verification, CLI and console, and a Unix-socket daemon with
-local/remote clients, non-blocking read-only/status operations, and optional
-token authentication.
+records and verification, CLI and console, a Unix-socket daemon with
+local/remote clients, non-blocking read-only/status operations, optional token
+authentication, and a static-init gzip/newc work-only appliance archive
+(verified structurally on this host). Weft enforces declared filesystem and
+TCP capabilities through Landlock when namespaces are unavailable.
 
-Not yet: network policy beyond Weft capability kinds, per-user authorization
-beyond one shared daemon token, live sandbox enforcement on this host, and the
-Loom boot image or minimal Linux init. A live OS sandbox needs `bwrap`, usable
-user namespaces, or the Landlock adapter; on a host without one, `auto` records
-the fallback in the run report.
+Not yet: booting the appliance under QEMU or hardware (this host has no QEMU or
+kernel image), appliance service supervision beyond the boot action, network
+policy beyond Weft capability kinds, seccomp/resource ceilings, or per-user
+authorization beyond one shared daemon token. On a host without `bwrap`, usable
+user namespaces, or Landlock, `sandbox=auto` records the direct-execution
+fallback in the run report.

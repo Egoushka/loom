@@ -1,0 +1,71 @@
+{
+  "keel": "v1",
+  "id": "https://example.org/estate/loom-appliance",
+  "name": "loom-appliance",
+  "version": "0.1.0",
+  "summary": "Work-only appliance manifest executed by Loom's static PID 1.",
+  "license": "MIT",
+  "types": {
+    "WorkRequest": {
+      "description": "Input file for the appliance work probe.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["input"],
+        "properties": {
+          "input": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "WorkReport": {
+      "description": "Appliance work outcome.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ok"],
+        "properties": {
+          "ok": { "type": "boolean" }
+        }
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "hello",
+      "summary": "Copy the bundled input to a declared output and record a proof.",
+      "input": "WorkRequest",
+      "output": "WorkReport",
+      "purity": "effectful",
+      "effects": ["fs.read", "fs.write", "process.exec"],
+      "idempotent": false,
+      "requires": ["workspace.read", "workspace.write", "workspace.exec"],
+      "bindings": [
+        { "kind": "cli", "command": ["/usr/bin/workprobe"] }
+      ]
+    }
+  ],
+  "capabilities": {
+    "workspace.read": { "kind": "fs.read", "scope": "$workspace" },
+    "workspace.write": { "kind": "fs.write", "scope": "$workspace" },
+    "workspace.exec": { "kind": "process.exec", "scope": "$workspace" }
+  },
+  "actions": [
+    {
+      "name": "hello",
+      "summary": "Copy the bundled input to out/result.txt and record a proof.",
+      "command": ["/usr/bin/workprobe"],
+      "cwd": ".",
+      "inputs": ["input.txt"],
+      "outputs": ["out/**"],
+      "purity": "effectful",
+      "cache": "content",
+      "proof": "required",
+      "requires": ["workspace.read", "workspace.write", "workspace.exec"],
+      "environment": {
+        "APPLIANCE": { "value": "work-only" }
+      },
+      "toolchain": ["loom@0.1.0"],
+      "timeoutSeconds": 30
+    }
+  ]
+}

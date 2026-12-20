@@ -231,15 +231,34 @@ and response DTOs, which keeps local and remote output shapes aligned.
 
 The daemon binds a Unix socket with mode `0600`, refuses a live socket, removes
 a stale one, and reloads the manifest per operation so edits are visible
-without restart. It is local-only and has no peer authentication beyond socket
-permissions; all operations serialize through one workbench, so one long run
-blocks status/plan requests until it finishes.
+without restart. Without a configured token it relies on socket permissions;
+with `--token-file` / `LOOM_TOKEN_FILE` / `LOOM_TOKEN` it checks the request's
+token in constant time before dispatch and answers `unauthorized` otherwise.
+Mutating operations serialize through one workbench; `plan`, `graph`, and
+`requires` dispatch read-only from disk and `status` replays a fresh kernel
+view, so reads do not block while a long action runs.
+
+## Work-only appliance
+
+`scripts/build-appliance.sh` packages the runtime into a gzip/newc initramfs.
+`appliance/init.rs` is a static `no_std` PID 1 using raw x86_64 syscalls: it
+mounts devtmpfs, proc, and sysfs, opens `/dev/console`, parses the kernel
+command line for `weft.action=` and `weft.halt`, runs the bundled Loom through
+`run` and `proof`, prints a pass/fail marker, then powers off or stays alive
+reaping children. `appliance/workprobe.rs` is a static `no_std` action binary
+that reads `/work/input.txt`, checks the declared `APPLIANCE` environment
+binding, and writes `/work/out/result.txt` so Loom records a cacheable output
+tree and signed proof. The initramfs also carries release Loom with its dynamic
+loader and libc, `/etc/loom/keel.json`, and the input file. The archive writer
+is deterministic and the integration test inspects newc entries, static ELF
+program headers, the manifest, gzip output, and the SHA-256 sidecar. A live
+QEMU boot remains to be exercised on a host with QEMU and a kernel image.
 
 ## Open design questions
 
-- Multi-action dependency graphs and action-level scheduling on top of Weft's
+- Action-level scheduling across concurrent graph runs on top of Weft's
   priority queue, and whether a daemon serves multiple workbenches/workspaces
   concurrently.
 - Loom-owned policy profiles separate from `--grant` convenience.
-- Live sandbox enforcement demonstration on hosts with `bwrap`, usable user
-  namespaces, or Landlock.
+- Boot verification and service supervision for the appliance, plus tighter
+  seccomp/cgroup ceilings and non-wildcard network policy.
