@@ -11,9 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use weft::capability::{scope_covers, CapabilityRequest, Grant};
 use weft::event::now_ms;
-use weft::executor::{execute_job, RunReport};
+use weft::executor::{execute_job_with_secrets, RunReport};
 use weft::sandbox::SandboxMode;
 use weft::scheduler::JobSpec;
+use weft::secrets::SecretStore;
 use weft::Kernel;
 
 #[derive(Clone, Debug)]
@@ -99,6 +100,7 @@ pub struct Workbench {
     workspace: PathBuf,
     manifest: Manifest,
     kernel: Kernel,
+    secrets: SecretStore,
 }
 
 impl Workbench {
@@ -108,6 +110,17 @@ impl Workbench {
         manifest_path: impl AsRef<Path>,
         state_dir: impl AsRef<Path>,
         workspace: Option<PathBuf>,
+    ) -> Result<Self> {
+        Self::open_with_secret_dir(manifest_path, state_dir, workspace, None)
+    }
+
+    /// Same as [`Workbench::open`], with an explicit host secret directory.
+    /// `None` uses `WEFT_SECRETS_DIR` / prefixed environment secrets.
+    pub fn open_with_secret_dir(
+        manifest_path: impl AsRef<Path>,
+        state_dir: impl AsRef<Path>,
+        workspace: Option<PathBuf>,
+        secret_dir: Option<PathBuf>,
     ) -> Result<Self> {
         let manifest_path = manifest_path.as_ref().to_path_buf();
         let manifest = load_manifest(&manifest_path)?;
@@ -122,13 +135,22 @@ impl Workbench {
         fs::create_dir_all(&state_dir)?;
         let state_dir = fs::canonicalize(&state_dir)?;
         let kernel = Kernel::open_with_workspace(&state_dir, &workspace)?;
+        let secrets = match secret_dir {
+            Some(dir) => SecretStore::new(Some(dir)),
+            None => SecretStore::from_env(),
+        };
         Ok(Self {
             manifest_path,
             state_dir,
             workspace,
             manifest,
             kernel,
+            secrets,
         })
+    }
+
+    pub fn secrets(&self) -> &SecretStore {
+        &self.secrets
     }
 
     pub fn manifest_path(&self) -> &Path {
@@ -247,11 +269,12 @@ impl Workbench {
             retry_backoff_ms: 0,
             not_before_ms: None,
             inputs: action.inputs.clone(),
+            environment: action.environment.clone(),
             sandbox: options.sandbox,
             timeout_ms,
         };
         self.kernel.enqueue(spec)?;
-        let report = execute_job(&mut self.kernel, &job_id, now_ms())?;
+        let report = execute_job_with_secrets(&mut self.kernel, &job_id, now_ms(), &self.secrets)?;
         let succeeded = report.state == "succeeded";
 
         let (output_ref, outputs) = if succeeded {

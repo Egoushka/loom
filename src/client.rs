@@ -14,16 +14,18 @@ struct LocalClient {
     manifest: PathBuf,
     state_dir: PathBuf,
     workspace: PathBuf,
+    secret_dir: Option<PathBuf>,
     workbench: Option<Box<Workbench>>,
 }
 
 impl LocalClient {
     fn workbench_mut(&mut self) -> Result<&mut Workbench> {
         if self.workbench.is_none() {
-            let workbench = Workbench::open(
+            let workbench = Workbench::open_with_secret_dir(
                 &self.manifest,
                 &self.state_dir,
                 Some(self.workspace.clone()),
+                self.secret_dir.clone(),
             )?;
             self.workbench = Some(Box::new(workbench));
         }
@@ -55,11 +57,21 @@ impl Client {
         state_dir: impl Into<PathBuf>,
         workspace: impl Into<PathBuf>,
     ) -> Self {
+        Self::local_with_secret_dir(manifest, state_dir, workspace, None)
+    }
+
+    pub fn local_with_secret_dir(
+        manifest: impl Into<PathBuf>,
+        state_dir: impl Into<PathBuf>,
+        workspace: impl Into<PathBuf>,
+        secret_dir: Option<PathBuf>,
+    ) -> Self {
         Client {
             inner: ClientInner::Local(LocalClient {
                 manifest: manifest.into(),
                 state_dir: state_dir.into(),
                 workspace: workspace.into(),
+                secret_dir,
                 workbench: None,
             }),
         }

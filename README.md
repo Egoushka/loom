@@ -20,9 +20,10 @@ remote CLI and console clients over a Unix socket.
   aliases to Weft requests, runs one action job, caches successful outputs,
   and signs pass/fail proofs.
 
-Loom adds no secrets and no host assumptions. Manifests, proofs, and cache
-entries are environment-agnostic; paths come from the working checkout and the
-state directory.
+Loom manifests carry no secret values. Action environment bindings name public
+literals or logical host secrets, and proofs and cache entries stay
+environment-agnostic; paths come from the working checkout and the state
+directory.
 
 ## Build and quickstart
 
@@ -96,6 +97,10 @@ Global options must precede the command. Defaults:
 The global `--socket PATH` option connects any other command (including
 `console`) to a running `loom serve` daemon. On `serve`, use the command-level
 `--socket PATH`; global `--socket` selects a daemon to connect to.
+Global `--secrets-dir PATH` supplies the host secret directory for action
+environment bindings (default: Weft's `WEFT_SECRETS_DIR` and prefixed
+environment fallback). Secret values are read at execution time only and
+never appear in manifests, action keys, events, proofs, or summaries.
 
 `run` options:
 
@@ -126,9 +131,11 @@ grants through Weft; Loom does not invent a second policy store.
 
 - Inputs are hashed as a Keel content tree (regular files matched by `inputs`
   globs, VCS metadata excluded, symlinks refused).
-- The action key covers repository id, action name, command, cwd, purity,
-  sorted outputs, sorted toolchain, and input tree. It matches Keel's reference
-  implementation byte for byte.
+- The action key covers repository id, action name, command, cwd, declared
+  environment bindings (public values and logical secret names), sorted
+  outputs, sorted toolchain, and input tree. It matches Keel's reference
+  implementation byte for byte. Rotating a secret value keeps the key; changing
+  the binding or logical name changes it.
 - A successful run with `cache: content` (or default cache for `pure`/`read`)
   stores every declared output file in Weft's CAS plus an output manifest that
   binds the output tree digest to the exact file entries.
@@ -184,12 +191,12 @@ create state, whether direct or remote.
 ## Current scope and non-goals
 
 Implemented: local manifest planning, capability provisioning and refusal,
-single-action execution through Weft, content caching/restore, signed proof
-records and verification, CLI and console, and a Unix-socket daemon with
-local/remote clients.
+single-action execution through Weft, declared environment and host secret
+resolution, content caching/restore, signed proof records and verification, CLI
+and console, and a Unix-socket daemon with local/remote clients.
 
-Not yet: multi-action build graphs, declared environment maps in Keel actions,
-network policy beyond Weft capability kinds, authenticated multi-user daemon
-access, and the Loom boot image or minimal Linux init. A live OS sandbox needs
-`bwrap` or usable user namespaces; on a host without either, `auto` records
-the fallback in the run report.
+Not yet: multi-action build graphs, network policy beyond Weft capability
+kinds, authenticated multi-user daemon access, live sandbox enforcement on this
+host, and the Loom boot image or minimal Linux init. A live OS sandbox needs
+`bwrap`, usable user namespaces, or the Landlock adapter; on a host without one,
+`auto` records the fallback in the run report.

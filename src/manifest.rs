@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use weft::capability::CapabilityRequest;
 use weft::hash::sha256_hex;
+use weft::scheduler::{is_valid_environment_name, EnvironmentBinding};
 
 const BUDGET_KINDS: &[&str] = &["spend.usd", "time.seconds", "spend.charge"];
 
@@ -44,6 +45,8 @@ pub struct Action {
     pub requires: Vec<String>,
     #[serde(default)]
     pub toolchain: Vec<String>,
+    #[serde(default)]
+    pub environment: BTreeMap<String, EnvironmentBinding>,
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
 }
@@ -168,6 +171,20 @@ fn validate_action(
                 action.name
             )));
         }
+    }
+    for (name, binding) in &action.environment {
+        if !is_valid_environment_name(name) {
+            return Err(Error::Manifest(format!(
+                "action {} has invalid environment variable {name:?}",
+                action.name
+            )));
+        }
+        binding.validate().map_err(|error| {
+            Error::Manifest(format!(
+                "action {} environment {name:?}: {error}",
+                action.name
+            ))
+        })?;
     }
     Ok(())
 }

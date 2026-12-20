@@ -78,8 +78,11 @@ The action key is `sha256:<hex>` of RFC 8785 canonical JSON of:
 }
 ```
 
-`environment` is reserved and `{}` in v1 until Keel standardizes declared
-environment maps. The fixture tested in both Python and Rust produces tree
+`environment` is the declared environment map: public entries appear as
+`{ "value": "..." }`, secret entries as `{ "secret": "<logical name>" }`.
+Secret values are resolved by the host at execution time and never enter the
+manifest, action key, proof, event log, or summary. An absent `environment`
+normalizes to `{}`. The fixture tested in both Python and Rust produces tree
 `sha256:abd706510564c75bac30966229feaed5684db93675715f54ed6c8c5df214a3cc`
 and action key
 `sha256:18461703daa66ef47e8440b47e475fcc408a9ef635f2541f699e527dabc8643c`.
@@ -105,6 +108,9 @@ Loom builds a Weft `JobSpec`:
 
 - command/cwd/inputs from the action
 - `requires` from mapped capability requests
+- `environment` declared bindings; Weft resolves `{ "secret": "<name>" }`
+  bindings from the configured secret directory or prefixed environment and
+  clears inherited variables before applying declared bindings plus `PATH`
 - `timeout_ms` from `--timeout-ms` or `timeoutSeconds * 1000`
 - `sandbox` from `--sandbox` (default `auto`)
 - one attempt, no retry backoff (retry policy is not part of the action
@@ -224,12 +230,9 @@ blocks status/plan requests until it finishes.
 
 ## Open design questions
 
-- Whether Keel actions should declare an environment map (and whether values
-  are literal or host-resolved) and how secrets are injected without entering
-  manifests or keys.
 - Multi-action dependency graphs and action-level scheduling on top of Weft's
   priority queue, and whether a daemon serves multiple workbenches/workspaces
   concurrently.
 - Loom-owned policy profiles separate from `--grant` convenience.
-- Live sandbox enforcement demonstration on hosts with `bwrap` or usable user
-  namespaces.
+- Live sandbox enforcement demonstration on hosts with `bwrap`, usable user
+  namespaces, or Landlock.

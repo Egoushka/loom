@@ -42,6 +42,8 @@ run options:
 global options:
   --socket PATH                connect to a running Loom daemon instead of
                                opening local state (not used by serve)
+  --secrets-dir PATH           directory of logical secret files for action
+                               environment bindings (default: WEFT_SECRETS_DIR)
 
 defaults:
   manifest is keel.json in the workspace; workspace is the manifest directory
@@ -53,6 +55,7 @@ struct Resolved {
     workspace: PathBuf,
     dir: PathBuf,
     socket: Option<PathBuf>,
+    secrets_dir: Option<PathBuf>,
 }
 
 fn absolutize(base: &Path, path: &Path) -> PathBuf {
@@ -102,11 +105,16 @@ fn resolve(global: &GlobalOptions) -> Result<Resolved> {
         None => default_state_dir(&workspace),
     };
     let socket = global.socket.as_ref().map(|path| absolutize(&cwd, path));
+    let secrets_dir = global
+        .secrets_dir
+        .as_ref()
+        .map(|path| absolutize(&cwd, path));
     Ok(Resolved {
         manifest,
         workspace,
         dir,
         socket,
+        secrets_dir,
     })
 }
 
@@ -120,20 +128,22 @@ fn write_error(err: &mut dyn Write, error: &Error) {
 }
 
 fn open(resolved: &Resolved) -> Result<Workbench> {
-    Workbench::open(
+    Workbench::open_with_secret_dir(
         &resolved.manifest,
         &resolved.dir,
         Some(resolved.workspace.clone()),
+        resolved.secrets_dir.clone(),
     )
 }
 
 fn connect(resolved: &Resolved) -> Client {
     match &resolved.socket {
         Some(socket) => Client::remote(socket.clone()),
-        None => Client::local(
+        None => Client::local_with_secret_dir(
             resolved.manifest.clone(),
             resolved.dir.clone(),
             resolved.workspace.clone(),
+            resolved.secrets_dir.clone(),
         ),
     }
 }

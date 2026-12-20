@@ -63,6 +63,127 @@ fn open_workbench(root: &Path, manifest_value: &Value) -> (Workbench, PathBuf) {
 }
 
 #[test]
+fn environment_secret_refs_resolve_without_entering_keys_or_proofs() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    let secrets = dir.path().join("secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    let token_path = secrets.join("demo.token");
+    fs::write(&token_path, "s3cr3t-value\n").unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let document = manifest(
+        json!([{
+            "name": "secret",
+            "command": ["sh", "-c", "mkdir -p out && printf '%s:%s' \"$PUBLIC\" \"$TOKEN\" > out/result.txt"],
+            "inputs": ["src/**"],
+            "outputs": ["out/**"],
+            "purity": "pure",
+            "cache": "content",
+            "proof": "required",
+            "requires": ["ws.read", "ws.exec"],
+            "environment": {
+                "PUBLIC": { "value": "public-value" },
+                "TOKEN": { "secret": "demo.token" }
+            }
+        }]),
+        read_exec_capabilities(),
+    );
+    let manifest_path = repo.join("keel.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+    let mut workbench = Workbench::open_with_secret_dir(
+        &manifest_path,
+        dir.path().join("state"),
+        Some(repo.clone()),
+        Some(secrets.clone()),
+    )
+    .unwrap();
+
+    let plan = workbench.plan("secret").unwrap();
+    assert_eq!(
+        plan.key_fields["environment"],
+        json!({
+            "PUBLIC": { "value": "public-value" },
+            "TOKEN": { "secret": "demo.token" }
+        })
+    );
+    assert!(!plan.key_fields.to_string().contains("s3cr3t-value"));
+
+    let first = workbench
+        .run_action(
+            "secret",
+            RunOptions {
+                grant: true,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(first.ok);
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "public-value:s3cr3t-value"
+    );
+    let summary_json = serde_json::to_string(&first).unwrap();
+    assert!(!summary_json.contains("s3cr3t-value"), "{summary_json}");
+    assert!(!plan.key_fields.to_string().contains("s3cr3t-value"));
+    assert!(!fs::read_to_string(dir.path().join("state/events.jsonl"))
+        .unwrap()
+        .contains("s3cr3t-value"));
+
+    // Rotating the secret value does not change the action key or its cache.
+    fs::write(&token_path, "rotated\n").unwrap();
+    fs::remove_dir_all(repo.join("out")).unwrap();
+    let cached = workbench
+        .run_action("secret", RunOptions::default())
+        .unwrap();
+    assert_eq!(cached.cache, CacheState::Hit);
+    assert_eq!(cached.action_key, first.action_key);
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "public-value:s3cr3t-value"
+    );
+    let rerun = workbench
+        .run_action(
+            "secret",
+            RunOptions {
+                cache: false,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(rerun.action_key, first.action_key);
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "public-value:rotated"
+    );
+
+    let mut changed = document.clone();
+    changed["actions"][0]["environment"]["TOKEN"] = json!({ "secret": "demo.token_v2" });
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+    workbench.reload_manifest().unwrap();
+    let other_plan = workbench.plan("secret").unwrap();
+    assert_ne!(other_plan.key, plan.key);
+    let error = workbench
+        .run_action("secret", RunOptions::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("demo.token_v2"), "{error}");
+    assert!(!error.to_string().contains("rotated"), "{error}");
+
+    let mut bad = document.clone();
+    bad["actions"][0]["environment"] = json!({ "TOKEN": { "value": "x", "secret": "y" } });
+    assert!(Manifest::parse(&serde_json::to_string(&bad).unwrap()).is_err());
+    let mut bad_name = document;
+    bad_name["actions"][0]["environment"] = json!({ "1BAD": { "value": "x" } });
+    assert!(Manifest::parse(&serde_json::to_string(&bad_name).unwrap()).is_err());
+}
+
+#[test]
 fn bundled_example_manifest_plans() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello");
     let manifest = Manifest::load(&root.join("keel.json")).unwrap();

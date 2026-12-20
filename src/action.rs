@@ -24,7 +24,7 @@ pub fn key_fields(manifest: &Manifest, action: &Action, tree: &str) -> Value {
         "action": action.name,
         "command": action.command,
         "cwd": action.cwd.as_deref().unwrap_or("."),
-        "environment": {},
+        "environment": &action.environment,
         "outputs": outputs,
         "purity": action.purity,
         "repository": manifest.id,

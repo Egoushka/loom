@@ -8,6 +8,7 @@ pub struct GlobalOptions {
     pub manifest: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
     pub socket: Option<PathBuf>,
+    pub secrets_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +211,13 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
             "--socket" => {
                 global.socket = Some(PathBuf::from(take_value(tokens, &mut index, "--socket")?));
             }
+            "--secrets-dir" => {
+                global.secrets_dir = Some(PathBuf::from(take_value(
+                    tokens,
+                    &mut index,
+                    "--secrets-dir",
+                )?));
+            }
             other if other.starts_with("--dir=") => {
                 global.dir = Some(PathBuf::from(&other["--dir=".len()..]));
             }
@@ -222,6 +230,9 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
             other if other.starts_with("--socket=") => {
                 global.socket = Some(PathBuf::from(&other["--socket=".len()..]));
             }
+            other if other.starts_with("--secrets-dir=") => {
+                global.secrets_dir = Some(PathBuf::from(&other["--secrets-dir=".len()..]));
+            }
             "-h" | "--help" => {
                 return Ok(Cli {
                     global,
@@ -230,7 +241,7 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
             }
             other if other.starts_with('-') => {
                 return Err(Error::Invalid(format!(
-                    "unknown global option {other:?}; global options are --dir, --manifest, --workspace, --socket"
+                    "unknown global option {other:?}; global options are --dir, --manifest, --workspace, --socket, --secrets-dir"
                 )));
             }
             _ => break,
