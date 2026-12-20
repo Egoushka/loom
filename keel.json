@@ -1,0 +1,110 @@
+{
+  "keel": "v1",
+  "id": "https://example.org/estate/loom",
+  "name": "loom",
+  "version": "0.1.0",
+  "summary": "Loom console-first work OS shell over Weft with cache, proofs, graphs, and daemon.",
+  "license": "MIT",
+  "types": {
+    "CheckRequest": {
+      "description": "Optional check scope label.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "scope": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "CheckReport": {
+      "description": "Check outcome summary.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "check",
+      "summary": "Run format, clippy, and tests for Loom.",
+      "input": "CheckRequest",
+      "output": "CheckReport",
+      "purity": "effectful",
+      "effects": [
+        "fs.read",
+        "fs.write",
+        "process.exec"
+      ],
+      "idempotent": true,
+      "requires": [
+        "workspace.read",
+        "workspace.write",
+        "workspace.exec"
+      ],
+      "bindings": [
+        {
+          "kind": "cli",
+          "command": [
+            "scripts/check.sh"
+          ]
+        }
+      ]
+    }
+  ],
+  "capabilities": {
+    "workspace.read": {
+      "kind": "fs.read",
+      "scope": "$workspace"
+    },
+    "workspace.write": {
+      "kind": "fs.write",
+      "scope": "$workspace"
+    },
+    "workspace.exec": {
+      "kind": "process.exec",
+      "scope": "$workspace"
+    }
+  },
+  "actions": [
+    {
+      "name": "check",
+      "summary": "Run format, clippy, and tests for Loom.",
+      "command": [
+        "scripts/check.sh"
+      ],
+      "cwd": ".",
+      "inputs": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "src/**",
+        "tests/**",
+        "scripts/**",
+        "examples/**"
+      ],
+      "outputs": [],
+      "purity": "effectful",
+      "cache": "none",
+      "proof": "required",
+      "requires": [
+        "workspace.read",
+        "workspace.write",
+        "workspace.exec"
+      ],
+      "toolchain": [
+        "rust@stable"
+      ],
+      "timeoutSeconds": 600
+    }
+  ]
+}
