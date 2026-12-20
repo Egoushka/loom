@@ -206,15 +206,30 @@ outputs. The proof index is append-only JSON Lines under `<state>/loom/`. A
 per-workspace default state directory prevents grants issued for one checkout
 from silently covering another.
 
+## Daemon and remote clients
+
+Loom reuses Weft's newline-delimited JSON protocol and request/response
+envelope rather than introducing a second framing, error model, or crypto
+stack. `loom serve --socket PATH` owns a single `Workbench` under a mutex and
+dispatches the same `ops::dispatch` vocabulary used by the local client.
+Read-only local `plan` and `requires` go through `dispatch_read_only` so they
+never open a kernel or create state. Remote requests reuse the same operations
+and response DTOs, which keeps local and remote output shapes aligned.
+
+The daemon binds a Unix socket with mode `0600`, refuses a live socket, removes
+a stale one, and reloads the manifest per operation so edits are visible
+without restart. It is local-only and has no peer authentication beyond socket
+permissions; all operations serialize through one workbench, so one long run
+blocks status/plan requests until it finishes.
+
 ## Open design questions
 
 - Whether Keel actions should declare an environment map (and whether values
   are literal or host-resolved) and how secrets are injected without entering
   manifests or keys.
 - Multi-action dependency graphs and action-level scheduling on top of Weft's
-  priority queue.
+  priority queue, and whether a daemon serves multiple workbenches/workspaces
+  concurrently.
 - Loom-owned policy profiles separate from `--grant` convenience.
-- Remote execution: Loom should speak Weft's Unix-socket protocol rather than
-  invent a second daemon protocol.
 - Live sandbox enforcement demonstration on hosts with `bwrap` or usable user
   namespaces.

@@ -11,6 +11,10 @@ pub enum Error {
         action: String,
         missing: Vec<String>,
     },
+    Remote {
+        kind: String,
+        message: String,
+    },
     Manifest(String),
     Tree(String),
     Proof(String),
@@ -29,9 +33,28 @@ impl Display for Error {
                 "action {action} is missing capability grants: {} (run `loom grant {action}` or pass `--grant`)",
                 missing.join(", ")
             ),
+            Error::Remote { message, .. } => write!(f, "{message}"),
             Error::Manifest(message) => write!(f, "manifest: {message}"),
             Error::Tree(message) => write!(f, "tree: {message}"),
             Error::Proof(message) => write!(f, "proof: {message}"),
+        }
+    }
+}
+
+impl Error {
+    /// Stable short kind used in protocol error responses.
+    pub fn kind(&self) -> &str {
+        match self {
+            Error::Io(_) => "io",
+            Error::Json(_) => "json",
+            Error::Weft(error) => error.kind(),
+            Error::Invalid(_) => "invalid_input",
+            Error::MissingAction(_) => "unknown_action",
+            Error::MissingCapability { .. } => "missing_capability",
+            Error::Remote { kind, .. } => kind.as_str(),
+            Error::Manifest(_) => "manifest",
+            Error::Tree(_) => "tree",
+            Error::Proof(_) => "proof",
         }
     }
 }

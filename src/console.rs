@@ -14,6 +14,9 @@ console commands:
   status [--json]
   help
   quit
+
+Launch with global `--dir`, `--manifest`, `--workspace`, or `--socket` options
+to choose local state or a running daemon.
 ";
 
 pub fn run(global: GlobalOptions, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {

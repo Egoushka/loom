@@ -3,10 +3,13 @@ use loom::manifest::Manifest;
 use loom::workbench::{CacheState, RunOptions, Workbench};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use weft::sandbox::SandboxMode;
 use weft::scheduler::JobState;
@@ -461,6 +464,258 @@ fn run_loom(args: &[&str], stdin: Option<&str>) -> (i32, String, String) {
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+struct Daemon {
+    child: Child,
+    socket: PathBuf,
+    announce: Value,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_daemon(dir: &Path, manifest_path: &Path, state: &Path, repo: &Path) -> Daemon {
+    let socket = dir.join("loom.sock");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_loom"))
+        .arg("--dir")
+        .arg(state)
+        .arg("--manifest")
+        .arg(manifest_path)
+        .arg("--workspace")
+        .arg(repo)
+        .args(["serve", "--socket"])
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("daemon exited before listening: {status}: {stderr}");
+        }
+        if UnixStream::connect(&socket).is_ok() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("daemon did not listen at {}", socket.display());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut line = String::new();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    reader.read_line(&mut line).unwrap();
+    let announce: Value = serde_json::from_str(line.trim())
+        .unwrap_or_else(|error| panic!("invalid daemon announce {line:?}: {error}"));
+    Daemon {
+        child,
+        socket,
+        announce,
+    }
+}
+
+#[test]
+fn daemon_serves_remote_cli_console_and_refuses_a_second_listener() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    let document = manifest(
+        json!([build_action(
+            "mkdir -p out && cat src/a.txt > out/result.txt"
+        )]),
+        read_exec_capabilities(),
+    );
+    let manifest_path = repo.join("keel.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+    let state = dir.path().join("state");
+    let daemon = start_daemon(dir.path(), &manifest_path, &state, &repo);
+    assert_eq!(daemon.announce["protocol"], "loom/v1");
+    assert_eq!(daemon.announce["manifest"]["name"], "demo");
+    assert_eq!(daemon.announce["manifest"]["version"], "0.1.0");
+    let mode = fs::metadata(&daemon.socket).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "daemon socket should be owner-only");
+    let socket_s = daemon.socket.to_str().unwrap();
+
+    let response = weft::protocol::call(
+        &daemon.socket,
+        &weft::protocol::Request::new("bogus", json!({})),
+    )
+    .unwrap();
+    assert!(!response.ok);
+    let error = response.error.unwrap();
+    assert_eq!(error.kind, "invalid_input");
+    assert!(error.message.contains("unknown operation"), "{error:?}");
+
+    let response = weft::protocol::call(
+        &daemon.socket,
+        &weft::protocol::Request::new("run", json!({ "action": "build", "timeoutMs": 0 })),
+    )
+    .unwrap();
+    assert!(!response.ok);
+    assert_eq!(response.error.unwrap().kind, "invalid_input");
+
+    let (code, stdout, stderr) = run_loom(&["--socket", socket_s, "plan", "build", "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let plan: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(plan["action"], "build");
+    assert_eq!(plan["requires"].as_array().unwrap().len(), 2);
+    assert!(plan["keyFields"].is_object());
+    let action_key = plan["key"].as_str().unwrap().to_string();
+    assert!(action_key.starts_with("sha256:"));
+
+    let (code, stdout, stderr) =
+        run_loom(&["--socket", socket_s, "requires", "build", "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let requires: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(requires.as_array().unwrap().len(), 2);
+    assert_eq!(requires[0]["alias"], "ws.read");
+
+    let (code, _stdout, stderr) = run_loom(&["--socket", socket_s, "run", "build"], None);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("missing capability grants"), "{stderr}");
+    assert!(!stderr.contains("missing_capability:"), "{stderr}");
+
+    let (code, stdout, stderr) = run_loom(&["--socket", socket_s, "status", "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["jobs"]["queued"], 0);
+    assert_eq!(status["proofs"], 0);
+    assert_eq!(status["grants"].as_array().unwrap().len(), 0);
+
+    let (code, stdout, stderr) = run_loom(
+        &["--socket", socket_s, "run", "build", "--grant", "--json"],
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let first: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(first["cache"], "miss");
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["actionKey"], action_key);
+    let record = first["proof"]["record"].as_str().unwrap().to_string();
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "hello\n"
+    );
+    let (code, stdout, stderr) =
+        run_loom(&["--socket", socket_s, "grant", "build", "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let grant: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(grant["action"], "build");
+    assert_eq!(grant["created"].as_array().unwrap().len(), 0);
+
+    fs::remove_dir_all(repo.join("out")).unwrap();
+    let (code, stdout, stderr) = run_loom(&["--socket", socket_s, "run", "build", "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let second: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(second["cache"], "hit");
+    assert_eq!(second["proof"]["record"], record);
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "hello\n"
+    );
+
+    let (code, stdout, stderr) =
+        run_loom(&["--socket", socket_s, "proof", "build", "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let proof: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(proof["actionKey"], action_key);
+    assert_eq!(proof["proof"]["record"], record);
+    assert_eq!(proof["proof"]["body"]["ok"], true);
+
+    let (code, stdout, stderr) =
+        run_loom(&["--socket", socket_s, "verify", &record, "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let verified: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(verified["record"], record);
+    assert_eq!(verified["body"]["actionKey"], action_key);
+
+    let (code, stdout, stderr) = run_loom(&["--socket", socket_s, "status"], None);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("grants: 2 active"), "{stdout}");
+    assert!(stdout.contains("proofs: 1"), "{stdout}");
+
+    let (code, stdout, stderr) = run_loom(
+        &["--socket", socket_s, "console"],
+        Some("plan build --json\nstatus\nrun build --json\nquit\n"),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("\"actionKey\""), "{stdout}");
+    assert!(stdout.contains("grants: 2 active"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+
+    let (code, _stdout, stderr) = run_loom(
+        &[
+            "--dir",
+            state.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--workspace",
+            repo.to_str().unwrap(),
+            "serve",
+            "--socket",
+            socket_s,
+        ],
+        None,
+    );
+    assert_eq!(code, 1);
+    assert!(stderr.contains("already in use"), "{stderr}");
+}
+
+#[test]
+fn daemon_replaces_stale_socket_and_reloads_manifest() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    let document = manifest(json!([build_action("true")]), read_exec_capabilities());
+    let manifest_path = repo.join("keel.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+    let state = dir.path().join("state");
+    let socket = dir.path().join("loom.sock");
+    {
+        let stale = UnixListener::bind(&socket).unwrap();
+        drop(stale);
+    }
+    assert!(socket.exists(), "stale socket path should remain");
+
+    let daemon = start_daemon(dir.path(), &manifest_path, &state, &repo);
+    let socket_s = daemon.socket.to_str().unwrap();
+    let (code, stdout, stderr) = run_loom(&["--socket", socket_s, "status", "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["manifest"]["version"], "0.1.0");
+
+    let mut updated = document;
+    updated["version"] = json!("0.2.0");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&updated).unwrap()).unwrap();
+    let (code, stdout, stderr) = run_loom(&["--socket", socket_s, "status", "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["manifest"]["version"], "0.2.0");
+    let (code, stdout, stderr) = run_loom(&["--socket", socket_s, "plan", "build", "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+    let plan: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(plan["manifest"]["version"], "0.2.0");
 }
 
 #[test]

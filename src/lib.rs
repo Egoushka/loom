@@ -9,10 +9,13 @@ pub mod action;
 pub mod args;
 pub mod canonical;
 pub mod cli;
+pub mod client;
 pub mod console;
 pub mod error;
 pub mod manifest;
+pub mod ops;
 pub mod proof;
+pub mod server;
 pub mod tree;
 pub mod workbench;
 

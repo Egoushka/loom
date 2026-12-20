@@ -7,6 +7,7 @@ pub struct GlobalOptions {
     pub dir: Option<PathBuf>,
     pub manifest: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -30,6 +31,7 @@ pub enum Command {
     Run(RunArgs),
     Proof { action: String, json: bool },
     Verify { record: String, json: bool },
+    Serve { socket: PathBuf },
     Console,
     Help,
 }
@@ -83,6 +85,33 @@ fn single_positional_with_json(rest: &[String], what: &str) -> Result<(String, b
     }
     let value = positional.ok_or_else(|| Error::Invalid(format!("missing {what}")))?;
     Ok((value, json))
+}
+
+fn parse_socket_flag(rest: &[String]) -> Result<PathBuf> {
+    let mut socket: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index].as_str();
+        match token {
+            "--socket" => {
+                if socket.is_some() {
+                    return Err(Error::Invalid("--socket given more than once".into()));
+                }
+                socket = Some(PathBuf::from(take_value(rest, &mut index, "--socket")?));
+            }
+            other if other.starts_with("--socket=") => {
+                if socket.is_some() {
+                    return Err(Error::Invalid("--socket given more than once".into()));
+                }
+                socket = Some(PathBuf::from(&other["--socket=".len()..]));
+            }
+            other => {
+                return Err(Error::Invalid(format!("unknown serve option {other:?}")));
+            }
+        }
+        index += 1;
+    }
+    socket.ok_or_else(|| Error::Invalid("serve needs --socket PATH".into()))
 }
 
 fn parse_run(rest: &[String]) -> Result<RunArgs> {
@@ -178,6 +207,9 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
                     "--workspace",
                 )?));
             }
+            "--socket" => {
+                global.socket = Some(PathBuf::from(take_value(tokens, &mut index, "--socket")?));
+            }
             other if other.starts_with("--dir=") => {
                 global.dir = Some(PathBuf::from(&other["--dir=".len()..]));
             }
@@ -187,6 +219,9 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
             other if other.starts_with("--workspace=") => {
                 global.workspace = Some(PathBuf::from(&other["--workspace=".len()..]));
             }
+            other if other.starts_with("--socket=") => {
+                global.socket = Some(PathBuf::from(&other["--socket=".len()..]));
+            }
             "-h" | "--help" => {
                 return Ok(Cli {
                     global,
@@ -195,7 +230,7 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
             }
             other if other.starts_with('-') => {
                 return Err(Error::Invalid(format!(
-                    "unknown global option {other:?}; global options are --dir, --manifest, --workspace"
+                    "unknown global option {other:?}; global options are --dir, --manifest, --workspace, --socket"
                 )));
             }
             _ => break,
@@ -238,6 +273,9 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
             let (record, json) = single_positional_with_json(rest, "proof record")?;
             Command::Verify { record, json }
         }
+        "serve" => Command::Serve {
+            socket: parse_socket_flag(rest)?,
+        },
         "console" => {
             if let Some(extra) = rest.first() {
                 return Err(Error::Invalid(format!(

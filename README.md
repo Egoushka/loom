@@ -7,7 +7,8 @@ proof records.
 
 Loom is not an image or a GUI yet. It is the local runtime layer that proves the
 contract between a manifest, the kernel, and a verdict before a bootable
-console shell is built on top.
+console shell is built on top. A local daemon exposes the same operations to
+remote CLI and console clients over a Unix socket.
 
 ## Relationship to Keel and Weft
 
@@ -52,10 +53,20 @@ $LOOM --manifest examples/hello/keel.json --dir /tmp/loom-hello-state console
 Interactive console commands mirror the CLI: `plan`, `requires`, `grant`, `run`,
 `proof`, `verify`, `status`, `help`, `quit`. Piped input suppresses prompts.
 
+Run the daemon and point another client at it:
+
+```bash
+$LOOM --manifest examples/hello/keel.json --dir /tmp/loom-hello-state \
+  serve --socket /tmp/loom-hello.sock &
+$LOOM --socket /tmp/loom-hello.sock status
+$LOOM --socket /tmp/loom-hello.sock run build --grant
+$LOOM --socket /tmp/loom-hello.sock console
+```
+
 ## CLI
 
 ```
-loom [--dir DIR] [--manifest FILE] [--workspace DIR] <command> [options]
+loom [--dir DIR] [--manifest FILE] [--workspace DIR] [--socket PATH] <command> [options]
 ```
 
 Global options must precede the command. Defaults:
@@ -79,7 +90,12 @@ Global options must precede the command. Defaults:
 | `run ACTION [--json]` | Run one action job; options below |
 | `proof ACTION [--json]` | Verify the latest signed proof for current inputs |
 | `verify RECORD [--json]` | Verify a signed proof record in CAS |
+| `serve --socket PATH` | Listen as a daemon for remote clients |
 | `console` | Line console over the same commands |
+
+The global `--socket PATH` option connects any other command (including
+`console`) to a running `loom serve` daemon. On `serve`, use the command-level
+`--socket PATH`; global `--socket` selects a daemon to connect to.
 
 `run` options:
 
@@ -131,6 +147,31 @@ grants through Weft; Loom does not invent a second policy store.
   cache hit and reruns the action. Weft's CAS repairs a corrupt object on the
   next `put`.
 
+## Daemon protocol
+
+`loom serve --socket PATH` owns one manifest-backed workbench (state, kernel,
+manifest) and serves requests one after another through a mutex. It reuses
+Weft's newline-delimited JSON protocol over a Unix domain socket:
+
+- Request: `{ "id"?: <json>, "op": "<name>", "params"?: <json> }`
+- Response: `{ "id"?: <json>, "ok": true, "result": ... }` or
+  `{ "id"?: <json>, "ok": false, "error": { "kind": "...", "message": "..." } }`
+
+Operations are `status`, `plan`, `requires`, `grant`, `run`, `proof`, and
+`verify`. Parameters mirror the CLI (`action`, `record`, and for `run`:
+`sandbox`, `timeoutMs`, `cache`, `grant`, `jobId`). Responses use the same
+JSON shapes as `--json` commands. On startup the daemon prints one JSON line
+announcing `listening`, `dir`, `workspace`, `manifest`, `protocol`, and
+`operations`.
+
+The socket is created with mode `0600`; any client that can open it has the
+daemon's workbench authority (running manifest actions, verifying proofs, and
+provisioning declared grants). A stale socket left by a dead process is
+replaced, while a live socket is refused. The manifest is reloaded from disk
+per operation, so edits to `keel.json` take effect without restarting the
+daemon. Local `plan` and `requires` still read only the manifest and do not
+create state, whether direct or remote.
+
 ## State layout
 
 ```
@@ -144,10 +185,11 @@ grants through Weft; Loom does not invent a second policy store.
 
 Implemented: local manifest planning, capability provisioning and refusal,
 single-action execution through Weft, content caching/restore, signed proof
-records and verification, CLI and console.
+records and verification, CLI and console, and a Unix-socket daemon with
+local/remote clients.
 
-Not yet: a Loom daemon or remote client (Weft already has a Unix-socket
-daemon), multi-action build graphs, declared environment maps in Keel actions,
-network policy beyond Weft capability kinds, and the Loom boot image or
-minimal Linux init. A live OS sandbox needs `bwrap` or usable user namespaces;
-on a host without either, `auto` records the fallback in the run report.
+Not yet: multi-action build graphs, declared environment maps in Keel actions,
+network policy beyond Weft capability kinds, authenticated multi-user daemon
+access, and the Loom boot image or minimal Linux init. A live OS sandbox needs
+`bwrap` or usable user namespaces; on a host without either, `auto` records
+the fallback in the run report.

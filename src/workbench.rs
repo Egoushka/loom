@@ -6,7 +6,7 @@ use crate::proof::{
     RunRef, VerifiedProof,
 };
 use crate::tree::{digest_tree, TreeEntry};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use weft::capability::{scope_covers, CapabilityRequest, Grant};
@@ -37,7 +37,7 @@ impl Default for RunOptions {
     }
 }
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheState {
     Hit,
@@ -45,7 +45,7 @@ pub enum CacheState {
     Disabled,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputSummary {
     pub tree: String,
@@ -53,7 +53,7 @@ pub struct OutputSummary {
     pub files: Vec<TreeEntry>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ProofSummary {
     pub record: String,
@@ -61,7 +61,7 @@ pub struct ProofSummary {
     pub digest: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct RunSummary {
     pub action: String,
@@ -110,13 +110,7 @@ impl Workbench {
         workspace: Option<PathBuf>,
     ) -> Result<Self> {
         let manifest_path = manifest_path.as_ref().to_path_buf();
-        let manifest = Manifest::load(&manifest_path).map_err(|error| match error {
-            Error::Io(io) => Error::Manifest(format!(
-                "cannot read manifest {}: {io}",
-                manifest_path.display()
-            )),
-            other => other,
-        })?;
+        let manifest = load_manifest(&manifest_path)?;
         let parent = manifest_path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -139,6 +133,12 @@ impl Workbench {
 
     pub fn manifest_path(&self) -> &Path {
         &self.manifest_path
+    }
+
+    /// Reload the manifest from disk so a long-lived daemon follows edits.
+    pub fn reload_manifest(&mut self) -> Result<()> {
+        self.manifest = load_manifest(&self.manifest_path)?;
+        Ok(())
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -378,6 +378,16 @@ impl Workbench {
         }
         unreachable!("u32 suffix space exhausted")
     }
+}
+
+fn load_manifest(manifest_path: &Path) -> Result<Manifest> {
+    Manifest::load(manifest_path).map_err(|error| match error {
+        Error::Io(io) => Error::Manifest(format!(
+            "cannot read manifest {}: {io}",
+            manifest_path.display()
+        )),
+        other => other,
+    })
 }
 
 fn run_ref(report: &RunReport) -> RunRef {
