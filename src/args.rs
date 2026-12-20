@@ -1,0 +1,257 @@
+use crate::error::{Error, Result};
+use std::path::PathBuf;
+use weft::sandbox::SandboxMode;
+
+#[derive(Clone, Debug, Default)]
+pub struct GlobalOptions {
+    pub dir: Option<PathBuf>,
+    pub manifest: Option<PathBuf>,
+    pub workspace: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunArgs {
+    pub action: String,
+    pub sandbox: SandboxMode,
+    pub timeout_ms: Option<u64>,
+    pub cache: bool,
+    pub grant: bool,
+    pub job_id: Option<String>,
+    pub json: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Command {
+    Init { json: bool },
+    Status { json: bool },
+    Plan { action: String, json: bool },
+    Requires { action: String, json: bool },
+    Grant { action: String, json: bool },
+    Run(RunArgs),
+    Proof { action: String, json: bool },
+    Verify { record: String, json: bool },
+    Console,
+    Help,
+}
+
+#[derive(Clone, Debug)]
+pub struct Cli {
+    pub global: GlobalOptions,
+    pub command: Command,
+}
+
+fn take_value(tokens: &[String], index: &mut usize, flag: &str) -> Result<String> {
+    *index += 1;
+    tokens
+        .get(*index)
+        .cloned()
+        .ok_or_else(|| Error::Invalid(format!("{flag} requires a value")))
+}
+
+fn parse_bool_flag(rest: &[String], flag: &str) -> Result<bool> {
+    let mut seen = false;
+    for token in rest {
+        if token == flag {
+            if seen {
+                return Err(Error::Invalid(format!("{flag} given more than once")));
+            }
+            seen = true;
+        } else {
+            return Err(Error::Invalid(format!("unexpected argument {token:?}")));
+        }
+    }
+    Ok(seen)
+}
+
+fn single_positional_with_json(rest: &[String], what: &str) -> Result<(String, bool)> {
+    let mut positional: Option<String> = None;
+    let mut json = false;
+    for token in rest {
+        match token.as_str() {
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(Error::Invalid(format!("unknown option {other:?}")));
+            }
+            other => {
+                if positional.replace(other.to_string()).is_some() {
+                    return Err(Error::Invalid(format!(
+                        "expected one {what}, got an extra argument {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+    let value = positional.ok_or_else(|| Error::Invalid(format!("missing {what}")))?;
+    Ok((value, json))
+}
+
+fn parse_run(rest: &[String]) -> Result<RunArgs> {
+    let mut action: Option<String> = None;
+    let mut sandbox = SandboxMode::Auto;
+    let mut timeout_ms = None;
+    let mut cache = true;
+    let mut grant = false;
+    let mut job_id = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index].as_str();
+        match token {
+            "--sandbox" => {
+                let value = take_value(rest, &mut index, "--sandbox")?;
+                sandbox = SandboxMode::parse(&value)?;
+            }
+            "--timeout-ms" => {
+                let value = take_value(rest, &mut index, "--timeout-ms")?;
+                let parsed: u64 = value.parse().map_err(|_| {
+                    Error::Invalid(format!("--timeout-ms must be an integer: {value:?}"))
+                })?;
+                if parsed == 0 {
+                    return Err(Error::Invalid("--timeout-ms must be positive".to_string()));
+                }
+                timeout_ms = Some(parsed);
+            }
+            "--job-id" => {
+                job_id = Some(take_value(rest, &mut index, "--job-id")?);
+            }
+            "--no-cache" => cache = false,
+            "--grant" => grant = true,
+            "--json" => json = true,
+            other if other.starts_with("--sandbox=") => {
+                sandbox = SandboxMode::parse(&other["--sandbox=".len()..])?;
+            }
+            other if other.starts_with("--timeout-ms=") => {
+                let value = &other["--timeout-ms=".len()..];
+                let parsed: u64 = value.parse().map_err(|_| {
+                    Error::Invalid(format!("--timeout-ms must be an integer: {value:?}"))
+                })?;
+                if parsed == 0 {
+                    return Err(Error::Invalid("--timeout-ms must be positive".to_string()));
+                }
+                timeout_ms = Some(parsed);
+            }
+            other if other.starts_with("--job-id=") => {
+                job_id = Some(other["--job-id=".len()..].to_string());
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::Invalid(format!("unknown option {other:?}")));
+            }
+            other => {
+                if action.replace(other.to_string()).is_some() {
+                    return Err(Error::Invalid(format!(
+                        "expected one action, got an extra argument {other:?}"
+                    )));
+                }
+            }
+        }
+        index += 1;
+    }
+    let action = action.ok_or_else(|| Error::Invalid("missing action".to_string()))?;
+    Ok(RunArgs {
+        action,
+        sandbox,
+        timeout_ms,
+        cache,
+        grant,
+        job_id,
+        json,
+    })
+}
+
+pub fn parse(tokens: &[String]) -> Result<Cli> {
+    let mut global = GlobalOptions::default();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        match token {
+            "--dir" => {
+                global.dir = Some(PathBuf::from(take_value(tokens, &mut index, "--dir")?));
+            }
+            "--manifest" => {
+                global.manifest =
+                    Some(PathBuf::from(take_value(tokens, &mut index, "--manifest")?));
+            }
+            "--workspace" => {
+                global.workspace = Some(PathBuf::from(take_value(
+                    tokens,
+                    &mut index,
+                    "--workspace",
+                )?));
+            }
+            other if other.starts_with("--dir=") => {
+                global.dir = Some(PathBuf::from(&other["--dir=".len()..]));
+            }
+            other if other.starts_with("--manifest=") => {
+                global.manifest = Some(PathBuf::from(&other["--manifest=".len()..]));
+            }
+            other if other.starts_with("--workspace=") => {
+                global.workspace = Some(PathBuf::from(&other["--workspace=".len()..]));
+            }
+            "-h" | "--help" => {
+                return Ok(Cli {
+                    global,
+                    command: Command::Help,
+                });
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::Invalid(format!(
+                    "unknown global option {other:?}; global options are --dir, --manifest, --workspace"
+                )));
+            }
+            _ => break,
+        }
+        index += 1;
+    }
+    let Some(name) = tokens.get(index) else {
+        return Ok(Cli {
+            global,
+            command: Command::Help,
+        });
+    };
+    index += 1;
+    let rest = &tokens[index..];
+    let command = match name.as_str() {
+        "init" => Command::Init {
+            json: parse_bool_flag(rest, "--json")?,
+        },
+        "status" => Command::Status {
+            json: parse_bool_flag(rest, "--json")?,
+        },
+        "plan" => {
+            let (action, json) = single_positional_with_json(rest, "action")?;
+            Command::Plan { action, json }
+        }
+        "requires" => {
+            let (action, json) = single_positional_with_json(rest, "action")?;
+            Command::Requires { action, json }
+        }
+        "grant" => {
+            let (action, json) = single_positional_with_json(rest, "action")?;
+            Command::Grant { action, json }
+        }
+        "run" => Command::Run(parse_run(rest)?),
+        "proof" => {
+            let (action, json) = single_positional_with_json(rest, "action")?;
+            Command::Proof { action, json }
+        }
+        "verify" => {
+            let (record, json) = single_positional_with_json(rest, "proof record")?;
+            Command::Verify { record, json }
+        }
+        "console" => {
+            if let Some(extra) = rest.first() {
+                return Err(Error::Invalid(format!(
+                    "console takes no arguments; got {extra:?}"
+                )));
+            }
+            Command::Console
+        }
+        "help" => Command::Help,
+        other => {
+            return Err(Error::Invalid(format!(
+                "unknown command {other:?}; run `loom help`"
+            )));
+        }
+    };
+    Ok(Cli { global, command })
+}

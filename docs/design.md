@@ -1,0 +1,220 @@
+# Loom design
+
+Loom is the runtime slice between a public manifest standard (Keel) and a small
+work kernel (Weft). It exists to answer one question deterministically:
+
+> Given this checkout, this `keel/v1` manifest, and this action, what input tree,
+> capability grant, command run, output tree, and signed verdict result?
+
+The answer must be reproducible on another machine and must never turn an
+infrastructure failure into a reusable verdict.
+
+## Data flow
+
+```
+keel.json ──▶ Manifest validation ──▶ content tree digest
+                                            │
+                                            ▼
+                                    action key (sha256)
+                                            │
+                        ┌───────────────────┼───────────────────┐
+                        ▼                   ▼                   ▼
+                 proof cache lookup   capability map      Weft JobSpec
+                        │                   │                   │
+                        │                   ▼                   ▼
+                        │            grants missing?     signed event log
+                        │              refuse │         sandbox + process group
+                        │                     │                 │
+                        └──── hit: restore ───┴──── miss: run ──┘
+                                  │                         │
+                                  │             success ──▶ output tree + CAS
+                                  │                         │
+                                  ▼                         ▼
+                              proof summary       signed proof record + index
+```
+
+Loom depends only on public Weft modules (`Kernel`, `executor::execute_job`,
+`capability`, `hash`, `sign`, `cas`, `scheduler`, `sandbox`) and on Keel's
+documented JSON contracts. It does not write Weft event payloads directly.
+
+## Manifest loading and validation
+
+Loom validates the subset of `keel/v1` it executes before touching state:
+top-level `keel == "v1"`, absolute `id`, non-empty name/version/summary, unique
+lowercase dotted action names, non-empty argv, purity/cache/proof enums,
+relative paths without `..` or backslashes, capability alias references, and
+positive timeouts. The manifest digest is SHA-256 of RFC 8785 canonical JSON
+with top-level `provenance` removed, matching Keel exactly.
+
+Keel's reference validator remains the authority for the full manifest. Loom's
+validator is deliberately small so it can run without a Python toolchain while
+rejecting anything unsafe to execute.
+
+## Content trees and action keys
+
+A content tree is a deterministic list of regular files matched by an action's
+`inputs` globs relative to the workspace root. VCS directories (`.git`, `.hg`,
+`.svn`) are pruned; symlinks, non-regular files, and paths escaping the root are
+errors. Entries are sorted by POSIX relative path and contain:
+
+```json
+{ "executable": false, "hash": "sha256:<bytes>", "path": "src/a.txt", "size": 6 }
+```
+
+The tree digest is `sha256:<hex>` of RFC 8785 canonical JSON of the entry array.
+The action key is `sha256:<hex>` of RFC 8785 canonical JSON of:
+
+```json
+{
+  "action": "test",
+  "command": ["sh", "scripts/check.sh"],
+  "cwd": ".",
+  "environment": {},
+  "outputs": ["proofs/test.json"],
+  "purity": "effectful",
+  "repository": "https://example.org/acme/scanner",
+  "toolchain": ["scanner@0.4.0"],
+  "tree": "sha256:..."
+}
+```
+
+`environment` is reserved and `{}` in v1 until Keel standardizes declared
+environment maps. The fixture tested in both Python and Rust produces tree
+`sha256:abd706510564c75bac30966229feaed5684db93675715f54ed6c8c5df214a3cc`
+and action key
+`sha256:18461703daa66ef47e8440b47e475fcc408a9ef635f2541f699e527dabc8643c`.
+
+Changing any key field must invalidate reuse. The manifest digest is not part
+of the action key because the key already pins the repository id and all
+execution-relevant action fields; it is bound in the proof body instead.
+
+## Capability mapping and admission
+
+Each action requirement alias resolves through `manifest.capabilities` to a
+Weft `CapabilityRequest`. Before a job is enqueued Loom asks the kernel for
+missing requirements.
+
+`grant_action` creates grants only when no active grant of the same kind
+already covers the requested scope. This makes `--grant` idempotent and avoids
+silently replenishing an exhausted budget on every run. Budget leases, scope
+containment, and admission semantics stay in Weft.
+
+## Job execution
+
+Loom builds a Weft `JobSpec`:
+
+- command/cwd/inputs from the action
+- `requires` from mapped capability requests
+- `timeout_ms` from `--timeout-ms` or `timeoutSeconds * 1000`
+- `sandbox` from `--sandbox` (default `auto`)
+- one attempt, no retry backoff (retry policy is not part of the action
+  contract in v1)
+
+Execution uses `execute_job`, which starts the named job without consuming
+other queued work in the shared kernel. Output stdout/stderr hashes and a
+result bundle stay in Weft's CAS and a failed attempt remains inspectable in
+the job's attempt history and event log.
+
+## Failure classes
+
+| Class | Job created? | Proof published? | Cache written? |
+| --- | --- | --- | --- |
+| Unknown action / invalid manifest / tree | no | no | no |
+| Missing capability grants | no | no | no |
+| Sandbox policy or backend refusal | yes, Weft marks it failed | no | no |
+| Action exits nonzero or times out | yes, failed verdict | yes when proof mode includes it (`ok: false`) | no |
+| Action succeeds | yes | yes when proof mode includes it (`ok: true`) | yes when cache enabled |
+
+Sandbox policy refusals are infrastructure errors returned by `execute_job`;
+Loom propagates the error without publishing a verdict. Action failures are
+ordinary reports with `exit_code`/`error` and become signed failed proofs so a
+consumer can distinguish "checked and failed" from "never checked".
+
+## Output recording and cache restore
+
+On success Loom hashes the declared `outputs` globs from the workspace, puts
+every output file into the CAS (verifying its bytes and size against the tree
+entry), and stores an output manifest:
+
+```json
+{
+  "format": "loom/v1/outputs",
+  "tree": "sha256:...",
+  "files": [{ "path": "out/result.txt", "hash": "sha256:...", "size": 6, "executable": false }]
+}
+```
+
+Cache lookup scans the proof index newest-first for a successful entry for the
+action key and verifies everything before touching the workspace:
+
+1. the record is present in CAS and its bytes match its `sha256:` name;
+2. the signed envelope and digest verify through Weft;
+3. the signer key id matches the current kernel identity;
+4. the action key recomputed from the proof's key fields matches;
+5. the output manifest tree digest matches its entry list and the proof;
+6. every file matches the current action's declared `outputs`;
+7. every CAS object's bytes and size match its tree entry and no output path
+   is absolute, contains `..`, or traverses a symlink.
+
+Only after all checks pass are temporary files written and renamed into place.
+Any missing or invalid cache data falls through to a rerun. Failed proof
+entries never shadow earlier successful entries for the same action key.
+
+## Signed proof records
+
+A proof body uses camelCase JSON:
+
+```json
+{
+  "format": "loom/v1/proof",
+  "actionKey": "sha256:...",
+  "keyFields": { "...": "exact hashed key fields" },
+  "manifest": { "id": "https://...", "name": "scanner", "version": "0.4.0", "digest": "sha256:..." },
+  "ok": true,
+  "exitCode": 0,
+  "error": null,
+  "run": {
+    "jobId": "...",
+    "attempt": 1,
+    "exitCode": 0,
+    "error": null,
+    "stdout": "sha256:...",
+    "stderr": "sha256:...",
+    "output": "sha256:...",
+    "sandbox": "none",
+    "sandboxEnforced": false,
+    "sandboxNote": "..."
+  },
+  "outputs": { "tree": "sha256:...", "manifest": "sha256:..." },
+  "recordedAtMs": 0
+}
+```
+
+Loom signs the body with Weft's `sign_manifest` (Ed25519, `weft/v1/manifest`
+envelope), stores the signed envelope bytes in CAS, and records the envelope
+hash as the proof record id. `verify_record` checks the record name against the
+bytes, the envelope digest/signature, the proof format, and that `actionKey`
+equals the hash of `keyFields`. `loom/v1/proof` is Loom's own versioned schema;
+it intentionally composes with Weft's generic signing envelope rather than
+inventing new cryptography.
+
+## State and identity
+
+Weft state lives under `--dir`; the manifest checkout is the workspace root, and
+Loom never writes cache/proof metadata inside the workspace except declared
+outputs. The proof index is append-only JSON Lines under `<state>/loom/`. A
+per-workspace default state directory prevents grants issued for one checkout
+from silently covering another.
+
+## Open design questions
+
+- Whether Keel actions should declare an environment map (and whether values
+  are literal or host-resolved) and how secrets are injected without entering
+  manifests or keys.
+- Multi-action dependency graphs and action-level scheduling on top of Weft's
+  priority queue.
+- Loom-owned policy profiles separate from `--grant` convenience.
+- Remote execution: Loom should speak Weft's Unix-socket protocol rather than
+  invent a second daemon protocol.
+- Live sandbox enforcement demonstration on hosts with `bwrap` or usable user
+  namespaces.

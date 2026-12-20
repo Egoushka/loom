@@ -1,0 +1,54 @@
+{
+  "keel": "v1",
+  "id": "https://example.org/loom/hello",
+  "name": "hello",
+  "version": "0.1.0",
+  "summary": "Copy a greeting into a built output and prove it.",
+  "types": {
+    "Greeting": {
+      "description": "The built greeting text.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text"],
+        "properties": {
+          "text": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "greeting",
+      "summary": "Return a greeting shape for agents and clients.",
+      "description": "A pure formatting example; the build action produces the real file.",
+      "input": "Greeting",
+      "output": "Greeting",
+      "purity": "pure",
+      "idempotent": true,
+      "bindings": [
+        { "kind": "cli", "command": ["hello", "greeting"], "inputMode": "stdin-json" }
+      ]
+    }
+  ],
+  "capabilities": {
+    "workspace.read": { "kind": "fs.read", "scope": "$workspace" },
+    "workspace.exec": { "kind": "process.exec", "scope": "$workspace" }
+  },
+  "actions": [
+    {
+      "name": "build",
+      "summary": "Assemble the greeting.",
+      "command": ["sh", "-c", "mkdir -p out && tr a-z A-Z < src/hello.txt > out/hello.txt"],
+      "cwd": ".",
+      "inputs": ["src/**"],
+      "outputs": ["out/**"],
+      "purity": "pure",
+      "cache": "content",
+      "proof": "required",
+      "requires": ["workspace.read", "workspace.exec"],
+      "toolchain": ["loom-example@0.1.0"],
+      "timeoutSeconds": 30
+    }
+  ]
+}

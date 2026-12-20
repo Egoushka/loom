@@ -1,0 +1,637 @@
+use loom::error::Error;
+use loom::manifest::Manifest;
+use loom::workbench::{CacheState, RunOptions, Workbench};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use tempfile::tempdir;
+use weft::sandbox::SandboxMode;
+use weft::scheduler::JobState;
+
+fn manifest(actions: Value, capabilities: Value) -> Value {
+    json!({
+        "keel": "v1",
+        "id": "https://example.org/demo/repo",
+        "name": "demo",
+        "version": "0.1.0",
+        "summary": "Demo manifest for Loom tests.",
+        "capabilities": capabilities,
+        "actions": actions,
+    })
+}
+
+fn read_exec_capabilities() -> Value {
+    json!({
+        "ws.read": { "kind": "fs.read", "scope": "$workspace" },
+        "ws.exec": { "kind": "process.exec", "scope": "$workspace" }
+    })
+}
+
+fn build_action(script: &str) -> Value {
+    json!({
+        "name": "build",
+        "command": ["sh", "-c", script],
+        "cwd": ".",
+        "inputs": ["src/**"],
+        "outputs": ["out/**"],
+        "purity": "pure",
+        "cache": "content",
+        "proof": "required",
+        "requires": ["ws.read", "ws.exec"],
+        "toolchain": ["demo@0.1.0"]
+    })
+}
+
+fn open_workbench(root: &Path, manifest_value: &Value) -> (Workbench, PathBuf) {
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let manifest_path = repo.join("keel.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(manifest_value).unwrap(),
+    )
+    .unwrap();
+    let workbench =
+        Workbench::open(&manifest_path, root.join("state"), Some(repo.clone())).unwrap();
+    (workbench, repo)
+}
+
+#[test]
+fn bundled_example_manifest_plans() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello");
+    let manifest = Manifest::load(&root.join("keel.json")).unwrap();
+    let plan = loom::action::plan_action(&manifest, "build", &root).unwrap();
+    assert_eq!(plan.action.name, "build");
+    assert_eq!(plan.action.effective_proof(), "required");
+    assert!(plan.key.starts_with("sha256:"));
+}
+
+#[test]
+fn keys_match_python_reference_and_digest_ignores_provenance() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src/.git")).unwrap();
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    fs::write(repo.join("src/run.sh"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(repo.join("src/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(repo.join("src/.git/ignored"), "no").unwrap();
+    let document = json!({
+        "keel": "v1",
+        "id": "https://example.org/acme/scanner",
+        "name": "scanner",
+        "version": "0.4.0",
+        "summary": "Scan a diff for risky patterns and prove the check before merge.",
+        "capabilities": {},
+        "actions": [{
+            "name": "test",
+            "command": ["sh", "scripts/check.sh"],
+            "cwd": ".",
+            "inputs": ["src/**"],
+            "outputs": ["proofs/test.json"],
+            "purity": "effectful",
+            "cache": "none",
+            "proof": "required",
+            "requires": [],
+            "toolchain": ["scanner@0.4.0"],
+            "timeoutSeconds": 1800
+        }]
+    });
+    let manifest_path = repo.join("keel.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+    let parsed = Manifest::load(&manifest_path).unwrap();
+    let plan = loom::action::plan_action(&parsed, "test", &repo).unwrap();
+    assert_eq!(
+        plan.tree,
+        "sha256:abd706510564c75bac30966229feaed5684db93675715f54ed6c8c5df214a3cc"
+    );
+    assert_eq!(
+        plan.key,
+        "sha256:18461703daa66ef47e8440b47e475fcc408a9ef635f2541f699e527dabc8643c"
+    );
+
+    let mut with_provenance = document.clone();
+    with_provenance["provenance"] = json!({
+        "publisher": "someone",
+        "signature": { "alg": "ed25519", "key": "abc", "sig": "def" }
+    });
+    let other = Manifest::parse(&serde_json::to_string(&with_provenance).unwrap()).unwrap();
+    assert_eq!(parsed.digest, other.digest);
+}
+
+#[test]
+fn manifest_validation_rejects_bad_actions() {
+    let cases = [
+        json!({ "name": "Bad", "command": ["sh"], "inputs": [], "purity": "pure" }),
+        json!({ "name": "empty", "command": [], "inputs": [], "purity": "pure" }),
+        json!({ "name": "purity", "command": ["sh"], "inputs": [], "purity": "strange" }),
+        json!({ "name": "needs", "command": ["sh"], "inputs": [], "purity": "pure", "requires": ["missing"] }),
+        json!({ "name": "escape", "command": ["sh"], "inputs": ["../secret"], "purity": "pure" }),
+        json!({ "name": "absolute", "command": ["sh"], "inputs": ["/etc/passwd"], "purity": "pure" }),
+        json!({ "name": "cwd", "command": ["sh"], "inputs": [], "cwd": "../up", "purity": "pure" }),
+        json!({ "name": "cache", "command": ["sh"], "inputs": [], "purity": "pure", "cache": "always" }),
+        json!({ "name": "proof", "command": ["sh"], "inputs": [], "purity": "pure", "proof": "maybe" }),
+        json!({ "name": "timeout", "command": ["sh"], "inputs": [], "purity": "pure", "timeoutSeconds": 0 }),
+    ];
+    for action in cases {
+        let document = manifest(json!([action]), json!({}));
+        assert!(
+            Manifest::parse(&serde_json::to_string(&document).unwrap()).is_err(),
+            "accepted invalid action {document}"
+        );
+    }
+    let action = build_action("printf ok");
+    let duplicate = manifest(json!([action.clone(), action]), read_exec_capabilities());
+    assert!(Manifest::parse(&serde_json::to_string(&duplicate).unwrap()).is_err());
+}
+
+#[test]
+fn grants_cache_restore_and_proofs_work_end_to_end() {
+    let dir = tempdir().unwrap();
+    let document = manifest(
+        json!([build_action(
+            "mkdir -p out && cat src/a.txt > out/result.txt"
+        )]),
+        read_exec_capabilities(),
+    );
+    let (mut workbench, repo) = open_workbench(dir.path(), &document);
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+
+    let refused = workbench
+        .run_action("build", RunOptions::default())
+        .unwrap_err();
+    match refused {
+        Error::MissingCapability { missing, .. } => assert_eq!(missing.len(), 2),
+        other => panic!("unexpected error: {other}"),
+    }
+    assert!(workbench.kernel().jobs().is_empty());
+    assert_eq!(workbench.proof_count().unwrap(), 0);
+
+    let grant_options = RunOptions {
+        grant: true,
+        ..RunOptions::default()
+    };
+    let first = workbench.run_action("build", grant_options).unwrap();
+    assert!(first.ok);
+    assert_eq!(first.cache, CacheState::Miss);
+    assert_eq!(first.state, "succeeded");
+    assert_eq!(first.exit_code, Some(0));
+    assert!(first.job_id.is_some());
+    let outputs = first.outputs.as_ref().unwrap();
+    assert_eq!(outputs.files.len(), 1);
+    assert_eq!(outputs.files[0].path, "out/result.txt");
+    assert_eq!(outputs.files[0].size, 6);
+    let proof = first.proof.as_ref().unwrap().clone();
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(workbench.kernel().active_grants().len(), 2);
+
+    let created = workbench.grant_action("build").unwrap();
+    assert!(created.is_empty());
+    assert_eq!(workbench.kernel().active_grants().len(), 2);
+
+    fs::remove_dir_all(repo.join("out")).unwrap();
+    let second = workbench
+        .run_action("build", RunOptions::default())
+        .unwrap();
+    assert_eq!(second.cache, CacheState::Hit);
+    assert_eq!(second.action_key, first.action_key);
+    assert_eq!(second.outputs.as_ref().unwrap().tree, outputs.tree);
+    assert_eq!(second.proof.as_ref().unwrap().record, proof.record);
+    assert_eq!(second.job_id, first.job_id);
+    assert_eq!(workbench.kernel().jobs().len(), 1);
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "hello\n"
+    );
+
+    fs::write(repo.join("src/a.txt"), "world!\n").unwrap();
+    let third = workbench
+        .run_action("build", RunOptions::default())
+        .unwrap();
+    assert_eq!(third.cache, CacheState::Miss);
+    assert_ne!(third.action_key, first.action_key);
+    assert_ne!(third.job_id, first.job_id);
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "world!\n"
+    );
+
+    let (plan, verified) = workbench.proof_for_current_tree("build").unwrap();
+    assert_eq!(plan.key, third.action_key);
+    let verified = verified.unwrap();
+    assert!(verified.body.ok);
+    assert_eq!(verified.body.exit_code, Some(0));
+    assert_eq!(verified.body.action_key, third.action_key);
+    assert_eq!(verified.body.manifest.digest, workbench.manifest().digest);
+    let checked = workbench.verify_record(&verified.record).unwrap();
+    assert_eq!(checked.digest, verified.digest);
+}
+
+#[test]
+fn failed_proofs_do_not_hide_earlier_cached_outputs() {
+    let dir = tempdir().unwrap();
+    let script = "if [ -f flag ]; then exit 7; fi; mkdir -p out && printf ok > out/x";
+    let document = manifest(json!([build_action(script)]), read_exec_capabilities());
+    let (mut workbench, repo) = open_workbench(dir.path(), &document);
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+
+    let grant_options = RunOptions {
+        grant: true,
+        ..RunOptions::default()
+    };
+    let first = workbench.run_action("build", grant_options).unwrap();
+    assert!(first.ok);
+    let first_record = first.proof.as_ref().unwrap().record.clone();
+    assert_eq!(fs::read_to_string(repo.join("out/x")).unwrap(), "ok");
+
+    fs::write(repo.join("flag"), "fail now").unwrap();
+    fs::remove_dir_all(repo.join("out")).unwrap();
+    let failed = workbench
+        .run_action(
+            "build",
+            RunOptions {
+                cache: false,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(!failed.ok);
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.exit_code, Some(7));
+    assert_eq!(failed.cache, CacheState::Disabled);
+    assert!(failed.outputs.is_none());
+    let failed_record = failed.proof.as_ref().unwrap().record.clone();
+    assert_ne!(failed_record, first_record);
+    assert!(!repo.join("out").exists());
+
+    let (_, latest) = workbench.proof_for_current_tree("build").unwrap();
+    let latest = latest.unwrap();
+    assert!(!latest.body.ok);
+    assert_eq!(latest.body.exit_code, Some(7));
+    assert!(latest.body.outputs.is_none());
+
+    let cached = workbench
+        .run_action("build", RunOptions::default())
+        .unwrap();
+    assert_eq!(cached.cache, CacheState::Hit);
+    assert!(cached.ok);
+    assert_eq!(cached.proof.as_ref().unwrap().record, first_record);
+    assert_eq!(fs::read_to_string(repo.join("out/x")).unwrap(), "ok");
+    assert_eq!(workbench.kernel().jobs().len(), 2);
+}
+
+#[test]
+fn sandbox_policy_refusals_are_not_recorded_as_proofs() {
+    let dir = tempdir().unwrap();
+    let document = manifest(
+        json!([{
+            "name": "inspect",
+            "command": ["sh", "-c", "printf hi"],
+            "inputs": ["src/**"],
+            "outputs": [],
+            "purity": "read",
+            "cache": "none",
+            "proof": "required",
+            "requires": ["env"]
+        }]),
+        json!({ "env": { "kind": "env.read" } }),
+    );
+    let (mut workbench, _repo) = open_workbench(dir.path(), &document);
+    let error = workbench
+        .run_action(
+            "inspect",
+            RunOptions {
+                grant: true,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap_err();
+    match error {
+        Error::Weft(weft::Error::Sandbox(message)) => {
+            assert!(message.contains("sandbox mapping"), "{message}");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(workbench.proof_count().unwrap(), 0);
+    assert!(workbench
+        .proof_for_current_tree("inspect")
+        .unwrap()
+        .1
+        .is_none());
+    let jobs = workbench.kernel().jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, JobState::Failed);
+}
+
+#[test]
+fn action_timeout_override_records_a_failed_verdict() {
+    let dir = tempdir().unwrap();
+    let document = manifest(
+        json!([{
+            "name": "slow",
+            "command": ["sh", "-c", "sleep 5; mkdir -p out; printf late > out/x"],
+            "inputs": ["src/**"],
+            "outputs": ["out/**"],
+            "purity": "effectful",
+            "cache": "none",
+            "proof": "required",
+            "timeoutSeconds": 30
+        }]),
+        json!({}),
+    );
+    let (mut workbench, repo) = open_workbench(dir.path(), &document);
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    let summary = workbench
+        .run_action(
+            "slow",
+            RunOptions {
+                sandbox: SandboxMode::None,
+                timeout_ms: Some(100),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(!summary.ok);
+    assert_eq!(summary.state, "failed");
+    assert_eq!(summary.exit_code, None);
+    assert_eq!(summary.sandbox.as_deref(), Some("none"));
+    assert!(summary
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("timed out after 100 ms")));
+    let proof = summary.proof.as_ref().unwrap();
+    let verified = workbench.verify_record(&proof.record).unwrap();
+    assert!(!verified.body.ok);
+    assert_eq!(verified.body.exit_code, None);
+    assert!(verified.body.outputs.is_none());
+    assert_eq!(workbench.kernel().jobs().len(), 1);
+    assert_eq!(workbench.kernel().jobs()[0].state, JobState::Failed);
+}
+
+#[test]
+fn tampered_records_and_output_objects_force_a_rerun_and_repair() {
+    let dir = tempdir().unwrap();
+    let document = manifest(
+        json!([build_action(
+            "mkdir -p out && cat src/a.txt > out/result.txt"
+        )]),
+        read_exec_capabilities(),
+    );
+    let (mut workbench, repo) = open_workbench(dir.path(), &document);
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    let first = workbench
+        .run_action(
+            "build",
+            RunOptions {
+                grant: true,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    let first_record = first.proof.as_ref().unwrap().record.clone();
+    let output_hash = first.outputs.as_ref().unwrap().files[0].hash.clone();
+    let record_hex = first_record.strip_prefix("sha256:").unwrap();
+    let record_path = workbench
+        .state_dir()
+        .join("cas/objects")
+        .join(&record_hex[..2])
+        .join(record_hex);
+    fs::write(&record_path, b"{}").unwrap();
+
+    fs::remove_dir_all(repo.join("out")).unwrap();
+    let rerun = workbench
+        .run_action("build", RunOptions::default())
+        .unwrap();
+    assert_eq!(rerun.cache, CacheState::Miss);
+    assert!(rerun.ok);
+    assert_ne!(rerun.proof.as_ref().unwrap().record, first_record);
+    assert_eq!(workbench.kernel().jobs().len(), 2);
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "hello\n"
+    );
+
+    let output_hex = output_hash.strip_prefix("sha256:").unwrap();
+    let output_path = workbench
+        .state_dir()
+        .join("cas/objects")
+        .join(&output_hex[..2])
+        .join(output_hex);
+    fs::write(&output_path, b"corrupt").unwrap();
+    fs::remove_dir_all(repo.join("out")).unwrap();
+    let repaired = workbench
+        .run_action("build", RunOptions::default())
+        .unwrap();
+    assert_eq!(repaired.cache, CacheState::Miss);
+    assert!(repaired.ok);
+    assert_eq!(workbench.kernel().jobs().len(), 3);
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "hello\n"
+    );
+    assert!(workbench.kernel().cas().verify(&output_hash).unwrap());
+}
+
+fn run_loom(args: &[&str], stdin: Option<&str>) -> (i32, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_loom"));
+    command.args(args);
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    if let Some(input) = stdin {
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(input.as_bytes()).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn cli_and_console_cover_plan_grant_run_cache_proof_and_verify() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    let document = manifest(
+        json!([build_action(
+            "mkdir -p out && cat src/a.txt > out/result.txt"
+        )]),
+        read_exec_capabilities(),
+    );
+    let manifest_path = repo.join("keel.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+    let state = dir.path().join("state");
+    let state_s = state.to_str().unwrap();
+    let manifest_s = manifest_path.to_str().unwrap();
+
+    let (code, stdout, stderr) = run_loom(
+        &[
+            "--dir",
+            state_s,
+            "--manifest",
+            manifest_s,
+            "plan",
+            "build",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let plan: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(plan["action"], "build");
+    assert_eq!(plan["requires"].as_array().unwrap().len(), 2);
+    assert!(plan["key"].as_str().unwrap().starts_with("sha256:"));
+    assert!(!state.exists());
+
+    let (code, stdout, stderr) = run_loom(
+        &[
+            "--dir",
+            state_s,
+            "--manifest",
+            manifest_s,
+            "requires",
+            "build",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let requires: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(requires.as_array().unwrap().len(), 2);
+
+    let (code, _stdout, stderr) = run_loom(
+        &["--dir", state_s, "--manifest", manifest_s, "run", "build"],
+        None,
+    );
+    assert_eq!(code, 1);
+    assert!(stderr.contains("missing capability grants"), "{stderr}");
+
+    let (code, stdout, stderr) = run_loom(
+        &[
+            "--dir",
+            state_s,
+            "--manifest",
+            manifest_s,
+            "run",
+            "build",
+            "--grant",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let first: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(first["cache"], "miss");
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["outputs"]["files"][0]["path"], "out/result.txt");
+    let record = first["proof"]["record"].as_str().unwrap().to_string();
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "hello\n"
+    );
+
+    fs::remove_dir_all(repo.join("out")).unwrap();
+    let (code, stdout, stderr) = run_loom(
+        &[
+            "--dir",
+            state_s,
+            "--manifest",
+            manifest_s,
+            "run",
+            "build",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let second: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(second["cache"], "hit");
+    assert_eq!(second["proof"]["record"], record);
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "hello\n"
+    );
+
+    let (code, stdout, stderr) = run_loom(
+        &[
+            "--dir",
+            state_s,
+            "--manifest",
+            manifest_s,
+            "status",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["jobs"]["succeeded"], 1);
+    assert_eq!(status["jobs"]["failed"], 0);
+    assert_eq!(status["proofs"], 1);
+    assert_eq!(status["grants"].as_array().unwrap().len(), 2);
+
+    let (code, stdout, stderr) = run_loom(
+        &[
+            "--dir",
+            state_s,
+            "--manifest",
+            manifest_s,
+            "proof",
+            "build",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let proof: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(proof["proof"]["body"]["ok"], true);
+    assert_eq!(proof["proof"]["record"], record);
+
+    let (code, stdout, stderr) = run_loom(
+        &[
+            "--dir",
+            state_s,
+            "--manifest",
+            manifest_s,
+            "verify",
+            &record,
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let verified: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(verified["record"], record);
+    assert_eq!(verified["body"]["actionKey"], plan["key"]);
+
+    let (code, stdout, stderr) = run_loom(
+        &["--dir", state_s, "--manifest", manifest_s, "console"],
+        Some("plan build --json\nrequires build --json\nrun build --json\nstatus\nquit\n"),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("\"cache\": \"hit\""), "{stdout}");
+    assert!(stdout.contains("\"actionKey\""), "{stdout}");
+    assert!(stdout.contains("grants: 2 active"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+}

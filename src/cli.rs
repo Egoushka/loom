@@ -1,0 +1,553 @@
+use crate::action::plan_action;
+use crate::args::{Cli, Command, GlobalOptions, RunArgs};
+use crate::console;
+use crate::error::{Error, Result};
+use crate::manifest::Manifest;
+use crate::proof::VerifiedProof;
+use crate::workbench::{CacheState, RunOptions, RunSummary, Workbench};
+use std::env;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use weft::capability::{CapabilityRequest, Grant};
+use weft::hash::sha256_hex;
+use weft::scheduler::JobState;
+
+const HELP: &str = "\
+loom - console-first work OS shell over Weft
+
+usage:
+  loom [--dir DIR] [--manifest FILE] [--workspace DIR] <command> [options]
+
+commands:
+  init                         initialize state and print identity
+  status                       show kernel, manifest, grants, jobs, and proofs
+  plan ACTION [--json]         show input tree, action key, and requirements
+  requires ACTION [--json]     list capability requests for an action
+  grant ACTION [--json]        provision missing grants for an action
+  run ACTION [options]         run an action with content cache and proof
+  proof ACTION [--json]        show the latest signed proof for current inputs
+  verify RECORD [--json]       verify a signed proof record in CAS
+  console                      interactive line console
+  help                         show this help
+
+run options:
+  --sandbox MODE               none | auto | required (default auto)
+  --grant                      provision missing grants before running
+  --no-cache                   ignore cached outputs and run again
+  --timeout-ms N               override the action timeout for this attempt
+  --job-id ID                  choose the Weft job id
+  --json                       emit machine-readable JSON
+
+defaults:
+  manifest is keel.json in the workspace; workspace is the manifest directory
+  state lives under $XDG_STATE_HOME/loom/<workspace-hash> or ~/.local/state/loom
+";
+
+struct Resolved {
+    manifest: PathBuf,
+    workspace: PathBuf,
+    dir: PathBuf,
+}
+
+fn absolutize(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn default_state_dir(workspace: &Path) -> PathBuf {
+    let base = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
+        });
+    let Some(base) = base else {
+        return workspace.join(".loom");
+    };
+    let canonical = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let hash = sha256_hex(canonical.to_string_lossy().as_bytes());
+    base.join("loom").join(format!("workspace-{}", &hash[..16]))
+}
+
+fn resolve(global: &GlobalOptions) -> Result<Resolved> {
+    let cwd = env::current_dir()?;
+    let manifest = match &global.manifest {
+        Some(path) => absolutize(&cwd, path),
+        None => {
+            let workspace = match &global.workspace {
+                Some(path) => absolutize(&cwd, path),
+                None => cwd.clone(),
+            };
+            workspace.join("keel.json")
+        }
+    };
+    let workspace = match &global.workspace {
+        Some(path) => absolutize(&cwd, path),
+        None => manifest
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(&cwd)
+            .to_path_buf(),
+    };
+    let dir = match &global.dir {
+        Some(path) => absolutize(&cwd, path),
+        None => default_state_dir(&workspace),
+    };
+    Ok(Resolved {
+        manifest,
+        workspace,
+        dir,
+    })
+}
+
+fn print_json<T: serde::Serialize>(out: &mut dyn Write, value: &T) -> Result<()> {
+    writeln!(out, "{}", serde_json::to_string_pretty(value)?)?;
+    Ok(())
+}
+
+fn write_error(err: &mut dyn Write, error: &Error) {
+    let _ = writeln!(err, "error: {error}");
+}
+
+fn open(resolved: &Resolved) -> Result<Workbench> {
+    Workbench::open(
+        &resolved.manifest,
+        &resolved.dir,
+        Some(resolved.workspace.clone()),
+    )
+}
+
+fn format_request(alias: &str, request: &CapabilityRequest) -> String {
+    let mut text = String::from(alias);
+    text.push_str(" -> ");
+    text.push_str(&request.kind);
+    match (&request.scope, request.max) {
+        (Some(scope), Some(max)) => text.push_str(&format!(" (scope {scope}, max {max})")),
+        (Some(scope), None) => text.push_str(&format!(" (scope {scope})")),
+        (None, Some(max)) => text.push_str(&format!(" (max {max})")),
+        (None, None) => {}
+    }
+    text
+}
+
+fn format_grant(grant: &Grant) -> String {
+    let mut text = format!("{}: {}", grant.id, grant.kind);
+    if let Some(scope) = &grant.scope {
+        text.push_str(&format!(" scope {scope}"));
+    }
+    if let Some(max) = grant.max {
+        text.push_str(&format!(" max {max}"));
+    }
+    text
+}
+
+fn write_summary(out: &mut dyn Write, summary: &RunSummary) -> Result<()> {
+    writeln!(out, "action: {}", summary.action)?;
+    writeln!(out, "action key: {}", summary.action_key)?;
+    writeln!(out, "input tree: {}", summary.input_tree)?;
+    let cache = match summary.cache {
+        CacheState::Hit => "hit",
+        CacheState::Miss => "miss",
+        CacheState::Disabled => "disabled",
+    };
+    writeln!(out, "cache: {cache}")?;
+    if let Some(exit_code) = summary.exit_code {
+        if summary.ok {
+            writeln!(out, "state: {} (exit 0)", summary.state)?;
+        } else {
+            writeln!(out, "state: {} (exit {exit_code})", summary.state)?;
+        }
+    } else {
+        writeln!(out, "state: {}", summary.state)?;
+    }
+    if let Some(job_id) = &summary.job_id {
+        writeln!(
+            out,
+            "job: {job_id} (attempt {})",
+            summary.attempt.unwrap_or_default()
+        )?;
+    }
+    if let Some(sandbox) = &summary.sandbox {
+        let enforced = summary.sandbox_enforced.unwrap_or(false);
+        write!(out, "sandbox: {sandbox} (enforced: {enforced})")?;
+        if let Some(note) = &summary.sandbox_note {
+            write!(out, " - {note}")?;
+        }
+        writeln!(out)?;
+    }
+    if let Some(outputs) = &summary.outputs {
+        writeln!(
+            out,
+            "outputs: {} ({} files, manifest {})",
+            outputs.tree,
+            outputs.files.len(),
+            outputs.manifest
+        )?;
+    }
+    if let Some(proof) = &summary.proof {
+        writeln!(out, "proof: {} (digest {})", proof.record, proof.digest)?;
+    }
+    if let Some(error) = &summary.error {
+        writeln!(out, "error: {error}")?;
+    }
+    Ok(())
+}
+
+fn write_verified(out: &mut dyn Write, verified: &VerifiedProof) -> Result<()> {
+    writeln!(out, "record: {}", verified.record)?;
+    writeln!(out, "key id: {}", verified.key_id)?;
+    writeln!(out, "digest: {}", verified.digest)?;
+    writeln!(out, "action key: {}", verified.body.action_key)?;
+    writeln!(out, "ok: {}", verified.body.ok)?;
+    if let Some(exit_code) = verified.body.exit_code {
+        writeln!(out, "exit: {exit_code}")?;
+    }
+    if let Some(run) = &verified.body.run {
+        writeln!(
+            out,
+            "job: {} (attempt {}, sandbox {} enforced: {})",
+            run.job_id, run.attempt, run.sandbox, run.sandbox_enforced
+        )?;
+    }
+    if let Some(outputs) = &verified.body.outputs {
+        writeln!(
+            out,
+            "outputs: {} (manifest {})",
+            outputs.tree, outputs.manifest
+        )?;
+    }
+    if let Some(error) = &verified.body.error {
+        writeln!(out, "error: {error}")?;
+    }
+    Ok(())
+}
+
+fn command_plan(resolved: &Resolved, action: &str, json: bool, out: &mut dyn Write) -> Result<i32> {
+    let manifest = Manifest::load(&resolved.manifest)?;
+    let workspace = if resolved.workspace.exists() {
+        std::fs::canonicalize(&resolved.workspace)?
+    } else {
+        resolved.workspace.clone()
+    };
+    let plan = plan_action(&manifest, action, &workspace)?;
+    let requirements = manifest.requirements_for(action)?;
+    if json {
+        let requires: Vec<_> = requirements
+            .iter()
+            .map(|(alias, request)| {
+                serde_json::json!({
+                    "alias": alias,
+                    "kind": request.kind,
+                    "scope": request.scope,
+                    "max": request.max,
+                })
+            })
+            .collect();
+        let value = serde_json::json!({
+            "action": plan.action.name,
+            "summary": plan.action.summary,
+            "manifest": {
+                "id": manifest.id,
+                "name": manifest.name,
+                "version": manifest.version,
+                "digest": manifest.digest,
+            },
+            "key": plan.key,
+            "tree": plan.tree,
+            "keyFields": plan.key_fields,
+            "inputs": plan.action.inputs,
+            "outputs": plan.action.outputs,
+            "purity": plan.action.purity,
+            "cache": plan.action.effective_cache(),
+            "proof": plan.action.effective_proof(),
+            "requires": requires,
+        });
+        print_json(out, &value)?;
+    } else {
+        writeln!(out, "action: {}", plan.action.name)?;
+        if let Some(summary) = &plan.action.summary {
+            writeln!(out, "summary: {summary}")?;
+        }
+        writeln!(out, "action key: {}", plan.key)?;
+        writeln!(out, "input tree: {}", plan.tree)?;
+        writeln!(
+            out,
+            "manifest: {} {} ({})",
+            manifest.name, manifest.version, manifest.digest
+        )?;
+        writeln!(
+            out,
+            "cache: {}",
+            if plan.action.effective_cache() {
+                "content"
+            } else {
+                "none"
+            }
+        )?;
+        writeln!(out, "proof: {}", plan.action.effective_proof())?;
+        if requirements.is_empty() {
+            writeln!(out, "requires: none")?;
+        } else {
+            for (alias, request) in &requirements {
+                writeln!(out, "requires: {}", format_request(alias, request))?;
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn command_requires(
+    resolved: &Resolved,
+    action: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    let manifest = Manifest::load(&resolved.manifest)?;
+    let requirements = manifest.requirements_for(action)?;
+    if json {
+        let requires: Vec<_> = requirements
+            .iter()
+            .map(|(alias, request)| {
+                serde_json::json!({
+                    "alias": alias,
+                    "kind": request.kind,
+                    "scope": request.scope,
+                    "max": request.max,
+                })
+            })
+            .collect();
+        print_json(out, &requires)?;
+    } else if requirements.is_empty() {
+        writeln!(out, "no capability requirements")?;
+    } else {
+        for (alias, request) in &requirements {
+            writeln!(out, "{}", format_request(alias, request))?;
+        }
+    }
+    Ok(0)
+}
+
+fn command_grant(
+    resolved: &Resolved,
+    action: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    let mut workbench = open(resolved)?;
+    let created = workbench.grant_action(action)?;
+    if json {
+        let value = serde_json::json!({ "action": action, "created": created });
+        print_json(out, &value)?;
+    } else if created.is_empty() {
+        writeln!(out, "no new grants (already covered)")?;
+    } else {
+        for grant in &created {
+            writeln!(out, "granted {}", format_grant(grant))?;
+        }
+    }
+    Ok(0)
+}
+
+fn command_run(resolved: &Resolved, run: &RunArgs, out: &mut dyn Write) -> Result<i32> {
+    let mut workbench = open(resolved)?;
+    let options = RunOptions {
+        sandbox: run.sandbox,
+        timeout_ms: run.timeout_ms,
+        cache: run.cache,
+        grant: run.grant,
+        job_id: run.job_id.clone(),
+    };
+    let summary = workbench.run_action(&run.action, options)?;
+    if run.json {
+        print_json(out, &summary)?;
+    } else {
+        write_summary(out, &summary)?;
+    }
+    Ok(if summary.ok { 0 } else { 1 })
+}
+
+fn command_proof(
+    resolved: &Resolved,
+    action: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    let workbench = open(resolved)?;
+    let (plan, proof) = workbench.proof_for_current_tree(action)?;
+    if json {
+        let value = serde_json::json!({
+            "action": plan.action.name,
+            "actionKey": plan.key,
+            "proof": proof,
+        });
+        print_json(out, &value)?;
+    } else if let Some(proof) = &proof {
+        write_verified(out, proof)?;
+    } else {
+        writeln!(
+            out,
+            "no proof for action {} at action key {}",
+            plan.action.name, plan.key
+        )?;
+    }
+    Ok(if proof.is_some() { 0 } else { 1 })
+}
+
+fn command_verify(
+    resolved: &Resolved,
+    record: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    let workbench = open(resolved)?;
+    let verified = workbench.verify_record(record)?;
+    if json {
+        print_json(out, &verified)?;
+    } else {
+        write_verified(out, &verified)?;
+    }
+    Ok(0)
+}
+
+fn status_value(workbench: &Workbench) -> Result<serde_json::Value> {
+    let kernel = workbench.kernel();
+    let jobs = kernel.jobs();
+    let count = |state: JobState| jobs.iter().filter(|job| job.state == state).count();
+    Ok(serde_json::json!({
+        "dir": workbench.state_dir(),
+        "workspace": workbench.workspace(),
+        "manifest": {
+            "id": workbench.manifest().id,
+            "name": workbench.manifest().name,
+            "version": workbench.manifest().version,
+            "digest": workbench.manifest().digest,
+        },
+        "head": kernel.head(),
+        "events": kernel.events().len(),
+        "identity": kernel.identity_info(),
+        "grants": kernel.active_grants(),
+        "leases": kernel.leases(),
+        "jobs": {
+            "queued": count(JobState::Queued),
+            "running": count(JobState::Running),
+            "succeeded": count(JobState::Succeeded),
+            "failed": count(JobState::Failed),
+            "cancelled": count(JobState::Cancelled),
+        },
+        "proofs": workbench.proof_count()?,
+    }))
+}
+
+fn command_init(resolved: &Resolved, json: bool, out: &mut dyn Write) -> Result<i32> {
+    let workbench = open(resolved)?;
+    let value = status_value(&workbench)?;
+    if json {
+        print_json(out, &value)?;
+    } else {
+        let kernel = workbench.kernel();
+        writeln!(out, "dir: {}", workbench.state_dir().display())?;
+        writeln!(out, "workspace: {}", workbench.workspace().display())?;
+        writeln!(
+            out,
+            "manifest: {} {} ({})",
+            workbench.manifest().name,
+            workbench.manifest().version,
+            workbench.manifest().digest
+        )?;
+        writeln!(out, "head: {}", kernel.head())?;
+        writeln!(out, "events: {}", kernel.events().len())?;
+        writeln!(
+            out,
+            "identity: {} ({})",
+            kernel.identity_info().key_id,
+            kernel.identity_info().public_key
+        )?;
+    }
+    Ok(0)
+}
+
+fn command_status(resolved: &Resolved, json: bool, out: &mut dyn Write) -> Result<i32> {
+    let workbench = open(resolved)?;
+    let value = status_value(&workbench)?;
+    if json {
+        print_json(out, &value)?;
+    } else {
+        let kernel = workbench.kernel();
+        writeln!(out, "dir: {}", workbench.state_dir().display())?;
+        writeln!(out, "workspace: {}", workbench.workspace().display())?;
+        writeln!(
+            out,
+            "manifest: {} {} ({})",
+            workbench.manifest().name,
+            workbench.manifest().version,
+            workbench.manifest().digest
+        )?;
+        writeln!(out, "head: {}", kernel.head())?;
+        writeln!(out, "events: {}", kernel.events().len())?;
+        writeln!(out, "identity: {}", kernel.identity_info().key_id)?;
+        writeln!(out, "grants: {} active", kernel.active_grants().len())?;
+        writeln!(out, "leases: {}", kernel.leases().len())?;
+        writeln!(out, "proofs: {}", workbench.proof_count()?)?;
+        let jobs = value.get("jobs").and_then(|jobs| jobs.as_object());
+        if let Some(jobs) = jobs {
+            let counts: Vec<String> = jobs
+                .iter()
+                .map(|(state, count)| format!("{state} {}", count.as_u64().unwrap_or(0)))
+                .collect();
+            writeln!(out, "jobs: {}", counts.join(", "))?;
+        }
+    }
+    Ok(0)
+}
+
+pub fn execute(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    match execute_inner(cli, out, err) {
+        Ok(code) => code,
+        Err(error) => {
+            write_error(err, &error);
+            1
+        }
+    }
+}
+
+fn execute_inner(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
+    match &cli.command {
+        Command::Help => {
+            write!(out, "{HELP}")?;
+            Ok(0)
+        }
+        Command::Console => console::run(cli.global, out, err),
+        _ => {
+            let resolved = resolve(&cli.global)?;
+            match &cli.command {
+                Command::Init { json } => command_init(&resolved, *json, out),
+                Command::Status { json } => command_status(&resolved, *json, out),
+                Command::Plan { action, json } => command_plan(&resolved, action, *json, out),
+                Command::Requires { action, json } => {
+                    command_requires(&resolved, action, *json, out)
+                }
+                Command::Grant { action, json } => command_grant(&resolved, action, *json, out),
+                Command::Run(run) => command_run(&resolved, run, out),
+                Command::Proof { action, json } => command_proof(&resolved, action, *json, out),
+                Command::Verify { record, json } => command_verify(&resolved, record, *json, out),
+                Command::Console | Command::Help => unreachable!(),
+            }
+        }
+    }
+}
+
+pub fn main(args: Vec<String>) -> i32 {
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let mut out = stdout.lock();
+    let mut err = stderr.lock();
+    match crate::args::parse(&args) {
+        Ok(cli) => execute(cli, &mut out, &mut err),
+        Err(error) => {
+            write_error(&mut err, &error);
+            1
+        }
+    }
+}
