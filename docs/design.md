@@ -216,7 +216,14 @@ from silently covering another.
 
 Loom reuses Weft's newline-delimited JSON protocol and request/response
 envelope rather than introducing a second framing, error model, or crypto
-stack. `loom serve --socket PATH` owns a single `Workbench` under a mutex and
+stack. `dependsOn` in a manifest forms an acyclic action graph; `loom plan` /
+`graph` shows nodes dependencies-first with per-node keys and an aggregate
+graph digest, and `loom run` executes each node in order, re-planning after
+dependencies produce inputs so each node caches and proves under its own key.
+`loom serve --socket PATH` owns a single `Workbench` under a mutex for writes
+and serves `plan`/`graph`/`requires` from disk plus a fresh read-only `status`
+view without blocking on a running action, with optional constant-time token
+authentication from `--token-file` or `LOOM_TOKEN_FILE` / `LOOM_TOKEN`. It
 dispatches the same `ops::dispatch` vocabulary used by the local client.
 Read-only local `plan` and `requires` go through `dispatch_read_only` so they
 never open a kernel or create state. Remote requests reuse the same operations

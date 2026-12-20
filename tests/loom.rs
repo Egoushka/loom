@@ -566,8 +566,21 @@ fn tampered_records_and_output_objects_force_a_rerun_and_repair() {
 }
 
 fn run_loom(args: &[&str], stdin: Option<&str>) -> (i32, String, String) {
+    run_loom_env(args, stdin, &[])
+}
+
+fn run_loom_env(
+    args: &[&str],
+    stdin: Option<&str>,
+    envs: &[(&str, &str)],
+) -> (i32, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_loom"));
     command.args(args);
+    command.env_remove("LOOM_TOKEN");
+    command.env_remove("LOOM_TOKEN_FILE");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     if stdin.is_some() {
         command.stdin(Stdio::piped());
     } else {
@@ -601,8 +614,20 @@ impl Drop for Daemon {
 }
 
 fn start_daemon(dir: &Path, manifest_path: &Path, state: &Path, repo: &Path) -> Daemon {
+    start_daemon_with(dir, manifest_path, state, repo, &[], &[])
+}
+
+fn start_daemon_with(
+    dir: &Path,
+    manifest_path: &Path,
+    state: &Path,
+    repo: &Path,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+) -> Daemon {
     let socket = dir.join("loom.sock");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_loom"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_loom"));
+    command
         .arg("--dir")
         .arg(state)
         .arg("--manifest")
@@ -611,11 +636,14 @@ fn start_daemon(dir: &Path, manifest_path: &Path, state: &Path, repo: &Path) -> 
         .arg(repo)
         .args(["serve", "--socket"])
         .arg(&socket)
+        .args(extra_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -1215,4 +1243,229 @@ fn dependency_graph_rejects_invalid_edges() {
     );
     let error = Manifest::parse(&serde_json::to_string(&cycle).unwrap()).unwrap_err();
     assert!(error.to_string().contains("cycle"), "{error}");
+}
+
+#[test]
+fn daemon_requires_configured_token_and_remote_client_sends_it() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    let document = manifest(
+        json!([build_action(
+            "mkdir -p out && cat src/a.txt > out/result.txt"
+        )]),
+        read_exec_capabilities(),
+    );
+    let manifest_path = repo.join("keel.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+    let state = dir.path().join("state");
+    let token_path = dir.path().join("token");
+    fs::write(&token_path, "s3cret-token\n").unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let token_s = token_path.to_str().unwrap();
+    let daemon = start_daemon_with(
+        dir.path(),
+        &manifest_path,
+        &state,
+        &repo,
+        &["--token-file", token_s],
+        &[],
+    );
+    assert_eq!(daemon.announce["auth"], true);
+    let socket_s = daemon.socket.to_str().unwrap();
+
+    let response = weft::protocol::call(
+        &daemon.socket,
+        &weft::protocol::Request::new("status", json!({})),
+    )
+    .unwrap();
+    assert!(!response.ok);
+    assert_eq!(response.error.unwrap().kind, "unauthorized");
+
+    let response = weft::protocol::call(
+        &daemon.socket,
+        &weft::protocol::Request::new("status", json!({})).with_auth("wrong-token"),
+    )
+    .unwrap();
+    assert!(!response.ok);
+    assert_eq!(response.error.unwrap().kind, "unauthorized");
+
+    let response = weft::protocol::call(
+        &daemon.socket,
+        &weft::protocol::Request::new("status", json!({})).with_auth("s3cret-token"),
+    )
+    .unwrap();
+    assert!(response.ok, "{:?}", response.error);
+    assert_eq!(response.result.unwrap()["proofs"], 0);
+
+    // Remote CLI without a token fails; env token and token-file both work.
+    let (code, _stdout, stderr) = run_loom_env(&["--socket", socket_s, "status"], None, &[]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("valid auth token required"), "{stderr}");
+    let (code, _stdout, stderr) = run_loom_env(
+        &["--socket", socket_s, "status"],
+        None,
+        &[("LOOM_TOKEN", "wrong-token")],
+    );
+    assert_ne!(code, 0);
+    assert!(stderr.contains("valid auth token required"), "{stderr}");
+
+    let (code, stdout, stderr) = run_loom_env(
+        &["--socket", socket_s, "plan", "build", "--json"],
+        None,
+        &[("LOOM_TOKEN", "s3cret-token")],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let plan: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(plan["action"], "build");
+
+    let (code, stdout, stderr) = run_loom_env(
+        &["--socket", socket_s, "run", "build", "--grant", "--json"],
+        None,
+        &[("LOOM_TOKEN_FILE", token_s)],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let run: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(run["ok"], true);
+
+    // Global --token-file also authenticates the remote client.
+    let (code, _stdout, stderr) = run_loom_env(
+        &[
+            "--token-file",
+            token_s,
+            "--socket",
+            socket_s,
+            "status",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(code, 0, "{stderr}");
+
+    // Environment-configured daemon token (LOOM_TOKEN_FILE).
+    let daemon2 = start_daemon_with(
+        &dir.path().join("second"),
+        &manifest_path,
+        &state,
+        &repo,
+        &[],
+        &[("LOOM_TOKEN_FILE", token_s)],
+    );
+    assert_eq!(daemon2.announce["auth"], true);
+    let socket2 = daemon2.socket.to_str().unwrap();
+    let (code, _stdout, stderr) = run_loom_env(&["--socket", socket2, "status"], None, &[]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("valid auth token required"), "{stderr}");
+    let (code, _stdout, stderr) = run_loom_env(
+        &["--socket", socket2, "status", "--json"],
+        None,
+        &[("LOOM_TOKEN", "s3cret-token")],
+    );
+    assert_eq!(code, 0, "{stderr}");
+}
+
+#[test]
+fn daemon_status_and_plans_stay_responsive_while_a_run_holds_the_lock() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    let document = manifest(
+        json!([{
+            "name": "slow",
+            "command": ["sh", "-c", "sleep 3; mkdir -p out && printf done > out/result.txt"],
+            "inputs": ["src/**"],
+            "outputs": ["out/**"],
+            "purity": "effectful",
+            "cache": "none",
+            "proof": "required",
+            "requires": ["ws.read", "ws.exec"]
+        }]),
+        read_exec_capabilities(),
+    );
+    let manifest_path = repo.join("keel.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+    let state = dir.path().join("state");
+    let daemon = start_daemon(dir.path(), &manifest_path, &state, &repo);
+    let socket_s = daemon.socket.to_str().unwrap();
+
+    // Grant first so the run only has to execute the slow job.
+    let (code, _stdout, stderr) =
+        run_loom(&["--socket", socket_s, "grant", "slow", "--json"], None);
+    assert_eq!(code, 0, "{stderr}");
+
+    let run_child = Command::new(env!("CARGO_BIN_EXE_loom"))
+        .args([
+            "--socket",
+            socket_s,
+            "run",
+            "slow",
+            "--sandbox",
+            "none",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_running = false;
+    while Instant::now() < deadline {
+        let started = Instant::now();
+        let status = weft::protocol::call_value(&daemon.socket, "status", json!({})).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "status blocked for {elapsed:?}"
+        );
+        if status["jobs"]["running"] == 1 {
+            saw_running = true;
+            assert_eq!(status["jobs"]["queued"], 0);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_running, "status never observed the running job");
+
+    let started = Instant::now();
+    let plan =
+        weft::protocol::call_value(&daemon.socket, "plan", json!({ "action": "slow" })).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "plan blocked while run was active"
+    );
+    assert_eq!(plan["action"], "slow");
+    let started = Instant::now();
+    let graph =
+        weft::protocol::call_value(&daemon.socket, "graph", json!({ "action": "slow" })).unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+
+    let output = run_child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["ok"], true);
+    assert_eq!(
+        fs::read_to_string(repo.join("out/result.txt")).unwrap(),
+        "done"
+    );
+    let status = weft::protocol::call_value(&daemon.socket, "status", json!({})).unwrap();
+    assert_eq!(status["jobs"]["running"], 0);
+    assert_eq!(status["jobs"]["succeeded"], 1);
 }

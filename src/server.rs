@@ -1,24 +1,49 @@
 //! Unix-socket daemon: one JSON request per line, one JSON response per line,
-//! using Weft's protocol envelope. State changes are serialized through a
-//! mutex around one manifest-backed workbench.
+//! using Weft's protocol envelope.
+//!
+//! Mutating operations are serialized through a mutex around one
+//! manifest-backed workbench. Read-only planning and status requests bypass
+//! that lock: `plan`, `graph`, and `requires` load the manifest directly, and
+//! `status` replays a fresh read-only kernel view so it reports a running job
+//! while the workbench lock is held. An optional token (from `--token-file`,
+//! `LOOM_TOKEN_FILE`, or `LOOM_TOKEN`) authenticates every request.
 
+use crate::auth;
 use crate::error::{Error, Result};
 use crate::ops;
 use crate::workbench::Workbench;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use weft::protocol::{encode_line, Request, Response};
+
+struct ServerState {
+    workbench: Arc<Mutex<Workbench>>,
+    manifest_path: PathBuf,
+    workspace: PathBuf,
+    state_dir: PathBuf,
+    token: Option<String>,
+}
 
 /// Serve a Loom daemon over `socket` until the process stops. Creates the
 /// socket with mode 0600 because any client can run manifest actions and issue
 /// grants through it.
 pub fn serve(workbench: Workbench, socket: &Path, out: &mut dyn Write) -> Result<()> {
+    serve_with_token(workbench, socket, None, out)
+}
+
+/// Same as [`serve`], requiring requests to carry `token` when it is set.
+pub fn serve_with_token(
+    workbench: Workbench,
+    socket: &Path,
+    token: Option<String>,
+    out: &mut dyn Write,
+) -> Result<()> {
     if let Some(parent) = socket.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -57,16 +82,23 @@ pub fn serve(workbench: Workbench, socket: &Path, out: &mut dyn Write) -> Result
             "digest": workbench.manifest().digest,
         },
         "protocol": "loom/v1",
-        "operations": ["status", "plan", "requires", "grant", "run", "proof", "verify"],
+        "auth": token.is_some(),
+        "operations": ["status", "plan", "graph", "requires", "grant", "run", "proof", "verify"],
     });
     writeln!(out, "{}", serde_json::to_string(&announce)?)?;
     out.flush()?;
-    let workbench = Arc::new(Mutex::new(workbench));
+    let state = Arc::new(ServerState {
+        manifest_path: workbench.manifest_path().to_path_buf(),
+        workspace: workbench.workspace().to_path_buf(),
+        state_dir: workbench.state_dir().to_path_buf(),
+        workbench: Arc::new(Mutex::new(workbench)),
+        token,
+    });
     for connection in listener.incoming() {
         match connection {
             Ok(stream) => {
-                let workbench = Arc::clone(&workbench);
-                thread::spawn(move || handle_connection(stream, workbench));
+                let state = Arc::clone(&state);
+                thread::spawn(move || handle_connection(stream, state));
             }
             Err(error) => eprintln!("loom serve: accept failed: {error}"),
         }
@@ -74,8 +106,7 @@ pub fn serve(workbench: Workbench, socket: &Path, out: &mut dyn Write) -> Result
     Ok(())
 }
 
-/// Handle one connection's request lines until EOF or a write failure.
-pub fn handle_connection(stream: UnixStream, workbench: Arc<Mutex<Workbench>>) {
+fn handle_connection(stream: UnixStream, state: Arc<ServerState>) {
     let mut writer = match stream.try_clone() {
         Ok(writer) => writer,
         Err(_) => return,
@@ -90,7 +121,7 @@ pub fn handle_connection(stream: UnixStream, workbench: Arc<Mutex<Workbench>>) {
             continue;
         }
         let response = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => dispatch_request(&workbench, request),
+            Ok(request) => dispatch_request(&state, request),
             Err(error) => Response::failure(None, "invalid_request", error.to_string()),
         };
         let encoded = match encode_line(&response) {
@@ -103,23 +134,45 @@ pub fn handle_connection(stream: UnixStream, workbench: Arc<Mutex<Workbench>>) {
     }
 }
 
-fn dispatch_request(workbench: &Arc<Mutex<Workbench>>, request: Request) -> Response {
+fn dispatch_request(state: &ServerState, request: Request) -> Response {
     let id = request.id.clone();
-    let mut guard = match workbench.lock() {
-        Ok(guard) => guard,
-        Err(_) => return Response::failure(id, "poisoned", "workbench state lock poisoned"),
-    };
-    dispatch_workbench(&mut guard, &request.op, request.params, id)
-}
-
-fn dispatch_workbench(
-    workbench: &mut Workbench,
-    op: &str,
-    params: Value,
-    id: Option<Value>,
-) -> Response {
-    match ops::dispatch(workbench, op, params) {
-        Ok(result) => Response::success(id, result),
-        Err(error) => Response::failure(id, error.kind(), error.to_string()),
+    if let Some(expected) = &state.token {
+        if !auth::token_matches(expected, request.auth.as_deref()) {
+            return Response::failure(id, "unauthorized", "valid auth token required");
+        }
+    }
+    match request.op.as_str() {
+        "plan" | "graph" | "requires" => match ops::dispatch_read_only(
+            &state.manifest_path,
+            &state.workspace,
+            &request.op,
+            request.params,
+        ) {
+            Ok(result) => Response::success(id, result),
+            Err(error) => Response::failure(id, error.kind(), error.to_string()),
+        },
+        "status" => match Workbench::open(
+            &state.manifest_path,
+            &state.state_dir,
+            Some(state.workspace.clone()),
+        ) {
+            Ok(mut fresh) => match ops::dispatch(&mut fresh, "status", request.params) {
+                Ok(result) => Response::success(id, result),
+                Err(error) => Response::failure(id, error.kind(), error.to_string()),
+            },
+            Err(error) => Response::failure(id, error.kind(), error.to_string()),
+        },
+        _ => {
+            let mut guard = match state.workbench.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return Response::failure(id, "poisoned", "workbench state lock poisoned")
+                }
+            };
+            match ops::dispatch(&mut guard, &request.op, request.params) {
+                Ok(result) => Response::success(id, result),
+                Err(error) => Response::failure(id, error.kind(), error.to_string()),
+            }
+        }
     }
 }

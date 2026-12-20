@@ -9,6 +9,7 @@ pub struct GlobalOptions {
     pub workspace: Option<PathBuf>,
     pub socket: Option<PathBuf>,
     pub secrets_dir: Option<PathBuf>,
+    pub token_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -24,16 +25,41 @@ pub struct RunArgs {
 
 #[derive(Clone, Debug)]
 pub enum Command {
-    Init { json: bool },
-    Status { json: bool },
-    Plan { action: String, json: bool },
-    Graph { action: String, json: bool },
-    Requires { action: String, json: bool },
-    Grant { action: String, json: bool },
+    Init {
+        json: bool,
+    },
+    Status {
+        json: bool,
+    },
+    Plan {
+        action: String,
+        json: bool,
+    },
+    Graph {
+        action: String,
+        json: bool,
+    },
+    Requires {
+        action: String,
+        json: bool,
+    },
+    Grant {
+        action: String,
+        json: bool,
+    },
     Run(RunArgs),
-    Proof { action: String, json: bool },
-    Verify { record: String, json: bool },
-    Serve { socket: PathBuf },
+    Proof {
+        action: String,
+        json: bool,
+    },
+    Verify {
+        record: String,
+        json: bool,
+    },
+    Serve {
+        socket: PathBuf,
+        token_file: Option<PathBuf>,
+    },
     Console,
     Help,
 }
@@ -89,8 +115,9 @@ fn single_positional_with_json(rest: &[String], what: &str) -> Result<(String, b
     Ok((value, json))
 }
 
-fn parse_socket_flag(rest: &[String]) -> Result<PathBuf> {
+fn parse_socket_flag(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>)> {
     let mut socket: Option<PathBuf> = None;
+    let mut token_file: Option<PathBuf> = None;
     let mut index = 0;
     while index < rest.len() {
         let token = rest[index].as_str();
@@ -107,13 +134,26 @@ fn parse_socket_flag(rest: &[String]) -> Result<PathBuf> {
                 }
                 socket = Some(PathBuf::from(&other["--socket=".len()..]));
             }
+            "--token-file" => {
+                if token_file.is_some() {
+                    return Err(Error::Invalid("--token-file given more than once".into()));
+                }
+                token_file = Some(PathBuf::from(take_value(rest, &mut index, "--token-file")?));
+            }
+            other if other.starts_with("--token-file=") => {
+                if token_file.is_some() {
+                    return Err(Error::Invalid("--token-file given more than once".into()));
+                }
+                token_file = Some(PathBuf::from(&other["--token-file=".len()..]));
+            }
             other => {
                 return Err(Error::Invalid(format!("unknown serve option {other:?}")));
             }
         }
         index += 1;
     }
-    socket.ok_or_else(|| Error::Invalid("serve needs --socket PATH".into()))
+    let socket = socket.ok_or_else(|| Error::Invalid("serve needs --socket PATH".into()))?;
+    Ok((socket, token_file))
 }
 
 fn parse_run(rest: &[String]) -> Result<RunArgs> {
@@ -219,6 +259,13 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
                     "--secrets-dir",
                 )?));
             }
+            "--token-file" => {
+                global.token_file = Some(PathBuf::from(take_value(
+                    tokens,
+                    &mut index,
+                    "--token-file",
+                )?));
+            }
             other if other.starts_with("--dir=") => {
                 global.dir = Some(PathBuf::from(&other["--dir=".len()..]));
             }
@@ -233,6 +280,9 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
             }
             other if other.starts_with("--secrets-dir=") => {
                 global.secrets_dir = Some(PathBuf::from(&other["--secrets-dir=".len()..]));
+            }
+            other if other.starts_with("--token-file=") => {
+                global.token_file = Some(PathBuf::from(&other["--token-file=".len()..]));
             }
             "-h" | "--help" => {
                 return Ok(Cli {
@@ -289,9 +339,10 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
             let (record, json) = single_positional_with_json(rest, "proof record")?;
             Command::Verify { record, json }
         }
-        "serve" => Command::Serve {
-            socket: parse_socket_flag(rest)?,
-        },
+        "serve" => {
+            let (socket, token_file) = parse_socket_flag(rest)?;
+            Command::Serve { socket, token_file }
+        }
         "console" => {
             if let Some(extra) = rest.first() {
                 return Err(Error::Invalid(format!(

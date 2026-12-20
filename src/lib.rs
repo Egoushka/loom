@@ -7,6 +7,7 @@
 
 pub mod action;
 pub mod args;
+pub mod auth;
 pub mod canonical;
 pub mod cli;
 pub mod client;

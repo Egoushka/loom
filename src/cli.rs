@@ -45,6 +45,9 @@ global options:
                                opening local state (not used by serve)
   --secrets-dir PATH           directory of logical secret files for action
                                environment bindings (default: WEFT_SECRETS_DIR)
+  --token-file PATH            daemon auth token file (default: LOOM_TOKEN_FILE
+                               or LOOM_TOKEN); serve also accepts it as a
+                               command option
 
 defaults:
   manifest is keel.json in the workspace; workspace is the manifest directory
@@ -57,6 +60,7 @@ struct Resolved {
     dir: PathBuf,
     socket: Option<PathBuf>,
     secrets_dir: Option<PathBuf>,
+    token_file: Option<PathBuf>,
 }
 
 fn absolutize(base: &Path, path: &Path) -> PathBuf {
@@ -110,12 +114,17 @@ fn resolve(global: &GlobalOptions) -> Result<Resolved> {
         .secrets_dir
         .as_ref()
         .map(|path| absolutize(&cwd, path));
+    let token_file = global
+        .token_file
+        .as_ref()
+        .map(|path| absolutize(&cwd, path));
     Ok(Resolved {
         manifest,
         workspace,
         dir,
         socket,
         secrets_dir,
+        token_file,
     })
 }
 
@@ -137,15 +146,18 @@ fn open(resolved: &Resolved) -> Result<Workbench> {
     )
 }
 
-fn connect(resolved: &Resolved) -> Client {
+fn connect(resolved: &Resolved) -> Result<Client> {
     match &resolved.socket {
-        Some(socket) => Client::remote(socket.clone()),
-        None => Client::local_with_secret_dir(
+        Some(socket) => {
+            let token = crate::auth::load_token(resolved.token_file.as_deref())?;
+            Ok(Client::remote_with_token(socket.clone(), token))
+        }
+        None => Ok(Client::local_with_secret_dir(
             resolved.manifest.clone(),
             resolved.dir.clone(),
             resolved.workspace.clone(),
             resolved.secrets_dir.clone(),
-        ),
+        )),
     }
 }
 
@@ -273,7 +285,7 @@ fn array_len(value: &Value, pointer: &str) -> usize {
 }
 
 fn command_plan(resolved: &Resolved, action: &str, json: bool, out: &mut dyn Write) -> Result<i32> {
-    let mut client = connect(resolved);
+    let mut client = connect(resolved)?;
     let plan = client.plan(action)?;
     if json {
         print_json(out, &plan)?;
@@ -320,7 +332,7 @@ fn command_graph(
     json: bool,
     out: &mut dyn Write,
 ) -> Result<i32> {
-    let mut client = connect(resolved);
+    let mut client = connect(resolved)?;
     let graph = client.graph(action)?;
     if json {
         print_json(out, &graph)?;
@@ -358,7 +370,7 @@ fn command_requires(
     json: bool,
     out: &mut dyn Write,
 ) -> Result<i32> {
-    let mut client = connect(resolved);
+    let mut client = connect(resolved)?;
     let requirements = client.requires(action)?;
     if json {
         print_json(out, &requirements)?;
@@ -378,7 +390,7 @@ fn command_grant(
     json: bool,
     out: &mut dyn Write,
 ) -> Result<i32> {
-    let mut client = connect(resolved);
+    let mut client = connect(resolved)?;
     let response: GrantResponse = client.grant(action)?;
     if json {
         print_json(out, &response)?;
@@ -393,7 +405,7 @@ fn command_grant(
 }
 
 fn command_run(resolved: &Resolved, run: &RunArgs, out: &mut dyn Write) -> Result<i32> {
-    let mut client = connect(resolved);
+    let mut client = connect(resolved)?;
     let options = RunOptions {
         sandbox: run.sandbox,
         timeout_ms: run.timeout_ms,
@@ -426,7 +438,7 @@ fn command_proof(
     json: bool,
     out: &mut dyn Write,
 ) -> Result<i32> {
-    let mut client = connect(resolved);
+    let mut client = connect(resolved)?;
     let view: ProofView = client.proof(action)?;
     if json {
         print_json(out, &view)?;
@@ -448,7 +460,7 @@ fn command_verify(
     json: bool,
     out: &mut dyn Write,
 ) -> Result<i32> {
-    let mut client = connect(resolved);
+    let mut client = connect(resolved)?;
     let verified = client.verify(record)?;
     if json {
         print_json(out, &verified)?;
@@ -459,7 +471,7 @@ fn command_verify(
 }
 
 fn command_init(resolved: &Resolved, json: bool, out: &mut dyn Write) -> Result<i32> {
-    let mut client = connect(resolved);
+    let mut client = connect(resolved)?;
     let value = client.status()?;
     if json {
         print_json(out, &value)?;
@@ -486,7 +498,7 @@ fn command_init(resolved: &Resolved, json: bool, out: &mut dyn Write) -> Result<
 }
 
 fn command_status(resolved: &Resolved, json: bool, out: &mut dyn Write) -> Result<i32> {
-    let mut client = connect(resolved);
+    let mut client = connect(resolved)?;
     let value = client.status()?;
     if json {
         print_json(out, &value)?;
@@ -518,11 +530,21 @@ fn command_status(resolved: &Resolved, json: bool, out: &mut dyn Write) -> Resul
     Ok(0)
 }
 
-fn command_serve(resolved: &Resolved, socket: &Path, out: &mut dyn Write) -> Result<i32> {
+fn command_serve(
+    resolved: &Resolved,
+    socket: &Path,
+    command_token_file: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<i32> {
     let cwd = env::current_dir()?;
     let socket = absolutize(&cwd, socket);
+    let token_file = match command_token_file {
+        Some(path) => Some(absolutize(&cwd, path)),
+        None => resolved.token_file.clone(),
+    };
+    let token = crate::auth::load_token(token_file.as_deref())?;
     let workbench = open(resolved)?;
-    crate::server::serve(workbench, &socket, out)?;
+    crate::server::serve_with_token(workbench, &socket, token, out)?;
     Ok(0)
 }
 
@@ -557,13 +579,13 @@ fn execute_inner(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i
                 Command::Run(run) => command_run(&resolved, run, out),
                 Command::Proof { action, json } => command_proof(&resolved, action, *json, out),
                 Command::Verify { record, json } => command_verify(&resolved, record, *json, out),
-                Command::Serve { socket } => {
+                Command::Serve { socket, token_file } => {
                     if cli.global.socket.is_some() {
                         return Err(Error::Invalid(
                             "global --socket selects a daemon to connect to; use `serve --socket PATH` to choose the listen socket".into(),
                         ));
                     }
-                    command_serve(&resolved, socket, out)
+                    command_serve(&resolved, socket, token_file.as_deref(), out)
                 }
                 Command::Console | Command::Help => unreachable!(),
             }

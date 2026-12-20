@@ -48,7 +48,10 @@ pub struct Client {
 
 enum ClientInner {
     Local(LocalClient),
-    Remote(PathBuf),
+    Remote {
+        socket: PathBuf,
+        token: Option<String>,
+    },
 }
 
 impl Client {
@@ -78,19 +81,26 @@ impl Client {
     }
 
     pub fn remote(socket: impl Into<PathBuf>) -> Self {
+        Self::remote_with_token(socket, None)
+    }
+
+    pub fn remote_with_token(socket: impl Into<PathBuf>, token: Option<String>) -> Self {
         Client {
-            inner: ClientInner::Remote(socket.into()),
+            inner: ClientInner::Remote {
+                socket: socket.into(),
+                token,
+            },
         }
     }
 
     pub fn is_remote(&self) -> bool {
-        matches!(self.inner, ClientInner::Remote(_))
+        matches!(self.inner, ClientInner::Remote { .. })
     }
 
     pub fn call(&mut self, op: &str, params: Value) -> Result<Value> {
         match &mut self.inner {
             ClientInner::Local(local) => local.call(op, params),
-            ClientInner::Remote(socket) => remote_call(socket, op, params),
+            ClientInner::Remote { socket, token } => remote_call(socket, token.clone(), op, params),
         }
     }
 
@@ -147,8 +157,8 @@ impl Client {
     }
 }
 
-fn remote_call(socket: &Path, op: &str, params: Value) -> Result<Value> {
-    match weft::protocol::call_value(socket, op, params) {
+fn remote_call(socket: &Path, token: Option<String>, op: &str, params: Value) -> Result<Value> {
+    match weft::protocol::call_value_with_auth(socket, op, params, token.as_deref()) {
         Ok(value) => Ok(value),
         Err(weft::Error::Api { kind, message }) => Err(Error::Remote { kind, message }),
         Err(error) => Err(Error::Remote {

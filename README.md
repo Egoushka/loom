@@ -17,8 +17,8 @@ remote CLI and console clients over a Unix socket.
 - **Weft** provides the signed event log, CAS, capability grants with budget
   leases, sandbox planning, and the process-group job executor.
 - **Loom** computes content trees and action keys, maps action capability
-  aliases to Weft requests, runs one action job, caches successful outputs,
-  and signs pass/fail proofs.
+  aliases to Weft requests, plans and runs dependency graphs where each node
+  has its own cache entry and signed proof, and signs pass/fail proofs.
 
 Loom manifests carry no secret values. Action environment bindings name public
 literals or logical host secrets, and proofs and cache entries stay
@@ -157,7 +157,13 @@ grants through Weft; Loom does not invent a second policy store.
 ## Daemon protocol
 
 `loom serve --socket PATH` owns one manifest-backed workbench (state, kernel,
-manifest) and serves requests one after another through a mutex. It reuses
+manifest) and serializes mutating requests through a mutex. Read-only `plan`,
+`graph`, and `requires` load the manifest without taking the lock, and `status`
+replays a fresh read-only kernel view so it reports an active run immediately.
+Optional token auth (`--token-file`, or `LOOM_TOKEN_FILE` / `LOOM_TOKEN`; the
+remote CLI sends the same sources or global `--token-file`) compares token
+hashes in constant time and rejects unauthenticated requests with
+`unauthorized` before dispatch. It reuses
 Weft's newline-delimited JSON protocol over a Unix domain socket:
 
 - Request: `{ "id"?: <json>, "op": "<name>", "params"?: <json> }`
@@ -190,13 +196,15 @@ create state, whether direct or remote.
 
 ## Current scope and non-goals
 
-Implemented: local manifest planning, capability provisioning and refusal,
-single-action execution through Weft, declared environment and host secret
-resolution, content caching/restore, signed proof records and verification, CLI
-and console, and a Unix-socket daemon with local/remote clients.
+Implemented: local manifest planning, dependency graph planning and execution,
+capability provisioning and refusal, execution through Weft, declared
+environment and host secret resolution, content caching/restore, signed proof
+records and verification, CLI and console, and a Unix-socket daemon with
+local/remote clients, non-blocking read-only/status operations, and optional
+token authentication.
 
-Not yet: multi-action build graphs, network policy beyond Weft capability
-kinds, authenticated multi-user daemon access, live sandbox enforcement on this
-host, and the Loom boot image or minimal Linux init. A live OS sandbox needs
-`bwrap`, usable user namespaces, or the Landlock adapter; on a host without one,
-`auto` records the fallback in the run report.
+Not yet: network policy beyond Weft capability kinds, per-user authorization
+beyond one shared daemon token, live sandbox enforcement on this host, and the
+Loom boot image or minimal Linux init. A live OS sandbox needs `bwrap`, usable
+user namespaces, or the Landlock adapter; on a host without one, `auto` records
+the fallback in the run report.
