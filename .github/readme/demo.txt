@@ -1,0 +1,21 @@
+$ rm -rf /tmp/loom-readme-demo examples/hello/out && cargo run --quiet -- --manifest examples/hello/keel.json --dir /tmp/loom-readme-demo run build --grant --sandbox none
+action: build
+action key: sha256:6ffda17a1cedacf69d7c225fd27f05b51b449cda2f7587234b5a48df9de2bf77
+input tree: sha256:1b03d5bdaf38b552bb8d3d730f7c995b35ddf5ebc32c949539b51d63293a02d4
+cache: miss
+state: succeeded (exit 0)
+job: loom-build-1797789130412 (attempt 1)
+sandbox: none (enforced: false) - sandbox disabled
+outputs: sha256:157ca4f68cd684d015dab5ddd58dfe711a02ee540b2dff85dfd71c7a40f024b3 (1 files, manifest sha256:956455dea754ebbaeb900219b4e5c45e109c2e56ab882389bcb9d57c2de277c3)
+proof: sha256:15fe47a3a5044ccb385795652777d88d501a343d9e2dfe44750e6b48f47f79cc (digest sha256:a684f69037c0ca499c14660a3fc08b9fa918fe1a0d5d2e9e46968010649da719)
+$ cat examples/hello/out/hello.txt
+HELLO, LOOM
+$ cargo run --quiet -- --manifest examples/hello/keel.json --dir /tmp/loom-readme-demo proof build
+record: sha256:15fe47a3a5044ccb385795652777d88d501a343d9e2dfe44750e6b48f47f79cc
+key id: sha256:50c256c2a5418bfe10913f1a275978734dafec1f0fa832ba2d08a4b0ec2ae4b2
+digest: sha256:a684f69037c0ca499c14660a3fc08b9fa918fe1a0d5d2e9e46968010649da719
+action key: sha256:6ffda17a1cedacf69d7c225fd27f05b51b449cda2f7587234b5a48df9de2bf77
+ok: true
+exit: 0
+job: loom-build-1797789130412 (attempt 1, sandbox none enforced: false)
+outputs: sha256:157ca4f68cd684d015dab5ddd58dfe711a02ee540b2dff85dfd71c7a40f024b3 (manifest sha256:956455dea754ebbaeb900219b4e5c45e109c2e56ab882389bcb9d57c2de277c3)
