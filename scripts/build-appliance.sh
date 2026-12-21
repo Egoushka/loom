@@ -19,7 +19,7 @@ esac
 if [ -n "${LOOM_BIN:-}" ]; then
   loom="$LOOM_BIN"
 else
-  cargo build --offline --release --bin loom
+  cargo build --locked --release --bin loom
   loom="$PWD/target/release/loom"
 fi
 if [ ! -x "$loom" ]; then

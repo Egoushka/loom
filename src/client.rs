@@ -137,6 +137,11 @@ impl Client {
         if let Some(job_id) = &options.job_id {
             params["jobId"] = json!(job_id);
         }
+        if !options.limits.is_empty() {
+            if let Ok(limits) = serde_json::to_value(&options.limits) {
+                params["limits"] = limits;
+            }
+        }
         params
     }
 

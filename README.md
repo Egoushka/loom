@@ -18,10 +18,9 @@ Loom runs Keel action graphs over the Weft kernel with content caching, signed p
 
 ## Quickstart
 
-You need Rust stable and git. Loom depends on the sibling [Weft](https://github.com/Egoushka/weft) checkout, then runs the included example and prints its signed proof.
+You need Rust stable and git; Cargo fetches the pinned [Weft](https://github.com/Egoushka/weft) release tag, so there is no sibling checkout to manage. This runs the included example and prints its signed proof.
 
 ```sh
-git clone --depth 1 https://github.com/Egoushka/weft
 git clone --depth 1 https://github.com/Egoushka/loom
 cd loom
 cargo build --locked --quiet
@@ -46,19 +45,18 @@ Loom manifests carry no secret values. Action environment bindings name public l
 
 - It does not boot the appliance under QEMU or hardware: this repository is tested structurally on a host without QEMU or a kernel image.
 - It does not supervise appliance services beyond the boot action.
-- It does not provide network policy beyond Weft capability kinds, seccomp filters, resource ceilings, or per-user authorization beyond one shared daemon token.
+- It does not provide network policy beyond Weft capability kinds, seccomp filters, cgroup accounting, or per-user authorization beyond one shared daemon token.
 - It does not replace Weft's kernel policy store: revoke or inspect grants through Weft.
 - On a host without `bwrap`, usable user namespaces, or Landlock, `sandbox=auto` records the direct-execution fallback in the run report.
 
 ## Build and CLI
 
-Rust stable; the crate depends on the sibling `../weft` checkout:
+Rust stable; the crate fetches the Weft release tag pinned in `Cargo.toml`:
 
 ```bash
-git clone https://github.com/Egoushka/weft ../weft
-cargo build --offline
-cargo test --offline
-cargo clippy --offline --all-targets -- -D warnings
+cargo build --locked
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Run the included example:
@@ -117,6 +115,7 @@ The global `--socket PATH` option connects any other command (including `console
 - `--grant` provision missing grants for this action before admission
 - `--no-cache` ignore cached outputs and run the command again
 - `--timeout-ms N` override the action's `timeoutSeconds` for this attempt
+- `--cpu-seconds N`, `--memory-bytes N`, `--file-size-bytes N`, `--open-files N`, `--processes N` override or add POSIX resource ceilings (`RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, `RLIMIT_NPROC`) for this attempt
 - `--job-id ID` choose the Weft job id
 - `--json` emit a machine-readable summary
 
@@ -161,7 +160,7 @@ Action `requires` entries name aliases in `capabilities`; each alias maps to a W
 - Request: `{ "id"?: <json>, "op": "<name>", "params"?: <json> }`
 - Response: `{ "id"?: <json>, "ok": true, "result": ... }` or `{ "id"?: <json>, "ok": false, "error": { "kind": "...", "message": "..." } }`
 
-Operations are `status`, `plan`, `graph`, `requires`, `grant`, `run`, `proof`, and `verify`. Parameters mirror the CLI (`action`, `record`, and for `run`: `sandbox`, `timeoutMs`, `cache`, `grant`, `jobId`). Responses use the same JSON shapes as `--json` commands. On startup the daemon prints one JSON line announcing `listening`, `dir`, `workspace`, `manifest`, `protocol`, `auth`, and `operations`.
+Operations are `status`, `plan`, `graph`, `requires`, `grant`, `run`, `proof`, and `verify`. Parameters mirror the CLI (`action`, `record`, and for `run`: `sandbox`, `timeoutMs`, `limits`, `cache`, `grant`, `jobId`). Responses use the same JSON shapes as `--json` commands. On startup the daemon prints one JSON line announcing `listening`, `dir`, `workspace`, `manifest`, `protocol`, `auth`, and `operations`.
 
 The socket is created with mode `0600`; any client that can open it has the daemon's workbench authority (running manifest actions, verifying proofs, and provisioning declared grants). A stale socket left by a dead process is replaced, while a live socket is refused. The manifest is reloaded from disk per operation, so edits to `keel.json` take effect without restarting the daemon. Local `plan` and `requires` still read only the manifest and do not create state, whether direct or remote.
 
@@ -178,8 +177,8 @@ The socket is created with mode `0600`; any client that can open it has the daem
 
 Implemented: local manifest planning, dependency graph planning and execution, capability provisioning and refusal, execution through Weft, declared environment and host secret resolution, content caching/restore, signed proof records and verification, CLI and console, a Unix-socket daemon with local/remote clients, non-blocking read-only/status operations, optional token authentication, and a static-init gzip/newc work-only appliance archive (verified structurally on this host). Weft enforces declared filesystem and TCP capabilities through Landlock when namespaces are unavailable.
 
-Not yet: booting the appliance under QEMU or hardware (this host has no QEMU or kernel image), appliance service supervision beyond the boot action, network policy beyond Weft capability kinds, seccomp/resource ceilings, or per-user authorization beyond one shared daemon token. On a host without `bwrap`, usable user namespaces, or Landlock, `sandbox=auto` records the direct-execution fallback in the run report.
+Not yet: booting the appliance under QEMU or hardware (this host has no QEMU or kernel image), appliance service supervision beyond the boot action, network policy beyond Weft capability kinds, seccomp/cgroup accounting, or per-user authorization beyond one shared daemon token. On a host without `bwrap`, usable user namespaces, or Landlock, `sandbox=auto` records the direct-execution fallback in the run report.
 
 ## Help and feedback
 
-Questions, bug reports and ideas go to [issues](https://github.com/Egoushka/loom/issues). Paste the command you ran, the manifest if it is public, and the full output; add `--json` for the machine-readable result.
+Questions, bug reports and ideas go to [issues](https://github.com/Egoushka/loom/issues). Paste the command you ran, the manifest if it is public, and the full output; add `--json` for the machine-readable result. There is no separate `doctor` command in Loom; run `scripts/check.sh` from a checkout (or `loom --version` for the installed binary) as a diagnostic.

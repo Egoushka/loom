@@ -14,7 +14,7 @@ use weft::capability::{scope_covers, CapabilityRequest, Grant};
 use weft::event::now_ms;
 use weft::executor::{execute_job_with_secrets, RunReport};
 use weft::sandbox::SandboxMode;
-use weft::scheduler::JobSpec;
+use weft::scheduler::{JobSpec, ResourceLimits};
 use weft::secrets::SecretStore;
 use weft::Kernel;
 
@@ -25,6 +25,7 @@ pub struct RunOptions {
     pub cache: bool,
     pub grant: bool,
     pub job_id: Option<String>,
+    pub limits: ResourceLimits,
 }
 
 impl Default for RunOptions {
@@ -35,6 +36,7 @@ impl Default for RunOptions {
             cache: true,
             grant: false,
             job_id: None,
+            limits: ResourceLimits::default(),
         }
     }
 }
@@ -291,6 +293,14 @@ impl Workbench {
                 .timeout_seconds
                 .map(|seconds| seconds.saturating_mul(1000))
         });
+        let declared = action.limits.clone().unwrap_or_default();
+        let limits = ResourceLimits {
+            cpu_seconds: options.limits.cpu_seconds.or(declared.cpu_seconds),
+            memory_bytes: options.limits.memory_bytes.or(declared.memory_bytes),
+            file_size_bytes: options.limits.file_size_bytes.or(declared.file_size_bytes),
+            open_files: options.limits.open_files.or(declared.open_files),
+            processes: options.limits.processes.or(declared.processes),
+        };
         let spec = JobSpec {
             id: job_id.clone(),
             command: action.command.clone(),
@@ -304,6 +314,7 @@ impl Workbench {
             environment: action.environment.clone(),
             sandbox: options.sandbox,
             timeout_ms,
+            limits,
         };
         self.kernel.enqueue(spec)?;
         let report = execute_job_with_secrets(&mut self.kernel, &job_id, now_ms(), &self.secrets)?;
