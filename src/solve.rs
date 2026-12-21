@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use weft::codec::b64url_encode;
 use weft::event::now_ms;
 use weft::hash::{sha256_hex, strip_sha256_prefix};
+use weft::models::{TracePrivacy, TraceRecord};
 use weft::sandbox::SandboxMode;
 use weft::scheduler::ResourceLimits;
 use weft::sign::{sign_manifest, verify_manifest, verify_signature};
@@ -1480,15 +1481,27 @@ fn lookup_cache(
     Ok(None)
 }
 
+fn round_signed_number(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return raw;
+    }
+    let rounded = (raw * 1_000_000.0).round() / 1_000_000.0;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
 fn normalize_signed_numbers(value: &mut Value) {
     match value {
         Value::Number(number) => {
             if number.is_f64() {
                 if let Some(raw) = number.as_f64() {
                     if raw.is_finite() {
-                        let rounded = (raw * 1_000_000.0).round() / 1_000_000.0;
-                        let rounded = if rounded == 0.0 { 0.0 } else { rounded };
-                        if let Some(canonical) = serde_json::Number::from_f64(rounded) {
+                        if let Some(canonical) =
+                            serde_json::Number::from_f64(round_signed_number(raw))
+                        {
                             *number = canonical;
                         }
                     }
@@ -1725,13 +1738,7 @@ fn build_trace_body(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn publish_trace(
-    workbench: &Workbench,
-    body: Value,
-    at: &str,
-    meta: (&str, &str, bool, f64, &str, &str, &str),
-) -> Result<TraceSummary> {
-    let (task, role, accepted, cost_usd, model, source, proof_record) = meta;
+fn publish_trace(workbench: &Workbench, body: Value, at: &str) -> Result<TraceSummary> {
     let (signed, digest) = sign_trace(workbench.kernel(), body, at)?;
     let bytes = serde_json::to_vec(&signed)?;
     let hash = workbench.kernel().cas().put(&bytes)?;
@@ -1741,22 +1748,6 @@ fn publish_trace(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    append_json_line(
-        &trace_index_path(workbench.state_dir()),
-        &TraceIndexEntry {
-            id: id.clone(),
-            record: record.clone(),
-            digest: digest.clone(),
-            task: task.to_string(),
-            accepted,
-            cost_usd,
-            role: role.to_string(),
-            model: model.to_string(),
-            source: source.to_string(),
-            at: at.to_string(),
-            proof_record: proof_record.to_string(),
-        },
-    )?;
     Ok(TraceSummary { id, record, digest })
 }
 
@@ -1786,7 +1777,7 @@ struct SolveMeta {
 
 #[allow(clippy::too_many_arguments)]
 fn publish_solve_trace(
-    workbench: &Workbench,
+    workbench: &mut Workbench,
     meta: &SolveMeta,
     request: &SolveRequest,
     validated: &ValidatedSolve,
@@ -1820,20 +1811,51 @@ fn publish_solve_trace(
         reason,
         error,
     );
-    publish_trace(
-        workbench,
-        body,
-        &meta.at,
-        (
-            &request.task,
-            actor_role,
+    let summary = publish_trace(workbench, body, &meta.at)?;
+    let trace = TraceRecord {
+        id: summary.id.clone(),
+        at: meta.at.clone(),
+        role: actor_role.to_string(),
+        model: actor_model.to_string(),
+        action: "solve".into(),
+        label: request.task.clone(),
+        score: round_signed_number(score),
+        abstained: !accepted,
+        source: source.to_string(),
+        latency_ms: round_signed_number(latency_ms),
+        verified: accepted,
+        accepted: Some(accepted),
+        cost_usd: round_signed_number(cost_usd),
+        prompt_digest: validated.input_digest.clone(),
+        proof_digest: if proof_record.is_empty() {
+            None
+        } else {
+            Some(proof_record.to_string())
+        },
+        digest: Some(summary.digest.clone()),
+        privacy: TracePrivacy {
+            label: validated.privacy.label.clone(),
+            egress: validated.privacy.egress.clone(),
+        },
+    };
+    workbench.kernel_mut().record_trace(trace)?;
+    append_json_line(
+        &trace_index_path(workbench.state_dir()),
+        &TraceIndexEntry {
+            id: summary.id.clone(),
+            record: summary.record.clone(),
+            digest: summary.digest.clone(),
+            task: request.task.clone(),
             accepted,
             cost_usd,
-            actor_model,
-            source,
-            proof_record,
-        ),
-    )
+            role: actor_role.to_string(),
+            model: actor_model.to_string(),
+            source: source.to_string(),
+            at: meta.at.clone(),
+            proof_record: proof_record.to_string(),
+        },
+    )?;
+    Ok(summary)
 }
 
 pub fn execute(workbench: &mut Workbench, request: SolveRequest) -> Result<SolveSummary> {

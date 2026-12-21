@@ -89,6 +89,41 @@ fn verify_artifacts(workbench: &Workbench, summary: &SolveSummary) -> Value {
     assert_eq!(trace["id"], summary.solve_id);
     assert_eq!(trace["actor"]["runtime"], "loom");
     assert_eq!(trace["outcome"]["verified"], summary.accepted);
+    let recorded = workbench.kernel().trace(&summary.trace.id).unwrap();
+    assert_eq!(recorded.role, trace["actor"]["role"].as_str().unwrap());
+    assert_eq!(recorded.model, trace["actor"]["model"].as_str().unwrap());
+    assert_eq!(recorded.label, summary.task);
+    assert_eq!(recorded.action, "solve");
+    assert_eq!(
+        recorded.source,
+        trace["decision"]["source"].as_str().unwrap()
+    );
+    assert_eq!(recorded.verified, summary.accepted);
+    assert_eq!(recorded.accepted, Some(summary.accepted));
+    assert_eq!(recorded.abstained, !summary.accepted);
+    assert_eq!(recorded.score, trace["decision"]["score"].as_f64().unwrap());
+    assert_eq!(
+        recorded.latency_ms,
+        trace["decision"]["latencyMs"].as_f64().unwrap()
+    );
+    assert_eq!(
+        recorded.cost_usd,
+        trace["outcome"]["costUsd"].as_f64().unwrap()
+    );
+    assert_eq!(
+        recorded.prompt_digest,
+        trace["task"]["promptDigest"].as_str().unwrap()
+    );
+    assert_eq!(
+        recorded.proof_digest.as_deref(),
+        Some(summary.proof.record.as_str())
+    );
+    assert_eq!(
+        recorded.digest.as_deref(),
+        Some(summary.trace.digest.as_str())
+    );
+    assert_eq!(recorded.privacy.label, summary.privacy.label);
+    assert_eq!(recorded.privacy.egress, summary.privacy.egress);
     trace
 }
 
@@ -222,6 +257,53 @@ fn action_rung_accepts_caches_and_emits_verifiable_proof_and_trace() {
     let cached_trace = verify_artifacts(&workbench, &second);
     assert_eq!(cached_trace["decision"]["source"], "cache");
     assert_eq!(fs::read_to_string(repo.join("runs.log")).unwrap(), "run\n");
+}
+
+#[test]
+fn trace_events_persist_and_replay_in_weft_log() {
+    let dir = tempdir().unwrap();
+    let action = shell_action(
+        "echo",
+        "mkdir -p out && cat .loom/managed/input.txt > out/answer.txt",
+        &[MANAGED_INPUT_PATH],
+        &["out/**"],
+        &["ws.read", "ws.write", "ws.exec"],
+    );
+    let (mut workbench, manifest_path, repo) =
+        open_workbench(dir.path(), &manifest(json!([action])));
+    let request = solve_request(json!({
+        "task": "echo",
+        "input": "hello",
+        "grant": true,
+        "privacy": { "label": "private", "egress": "none" },
+        "verifier": { "kind": "equals", "expected": "hello" },
+        "rungs": [{ "kind": "action", "action": "echo", "outputPath": "out/answer.txt" }]
+    }));
+    let first = execute(&mut workbench, request.clone()).unwrap();
+    let second = execute(&mut workbench, request).unwrap();
+    assert!(first.accepted && second.accepted);
+    assert_eq!(workbench.kernel().traces().len(), 2);
+    let recorded_prompt = {
+        let recorded = workbench.kernel().trace(&second.trace.id).unwrap();
+        assert_eq!(recorded.source, "cache");
+        assert_eq!(recorded.privacy.label, "private");
+        assert_eq!(recorded.privacy.egress, "none");
+        recorded.prompt_digest.clone()
+    };
+    let first_trace_id = first.trace.id.clone();
+    let first_proof = first.proof.record.clone();
+    let first_trace_digest = first.trace.digest.clone();
+    workbench.kernel().verify().unwrap();
+    drop(workbench);
+
+    let state = dir.path().join("state");
+    let reopened = Workbench::open(&manifest_path, &state, Some(repo)).unwrap();
+    reopened.kernel().verify().unwrap();
+    assert_eq!(reopened.kernel().traces().len(), 2);
+    let replayed = reopened.kernel().trace(&first_trace_id).unwrap();
+    assert_eq!(replayed.prompt_digest, recorded_prompt);
+    assert_eq!(replayed.proof_digest, Some(first_proof));
+    assert_eq!(replayed.digest, Some(first_trace_digest));
 }
 
 #[test]
