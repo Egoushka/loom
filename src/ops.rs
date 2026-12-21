@@ -14,7 +14,7 @@ use std::fs;
 use std::path::Path;
 use weft::capability::{CapabilityRequest, Grant};
 use weft::sandbox::SandboxMode;
-use weft::scheduler::JobState;
+use weft::scheduler::{JobState, ResourceLimits};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RequirementView {
@@ -115,6 +115,23 @@ fn opt_timeout_ms(params: &Value) -> Result<Option<u64>> {
                 "timeoutMs must be a positive integer".into(),
             )),
         },
+    }
+}
+
+fn opt_limits(params: &Value) -> Result<ResourceLimits> {
+    match params.get("limits") {
+        None | Some(Value::Null) => Ok(ResourceLimits::default()),
+        Some(value) => {
+            let limits: ResourceLimits = serde_json::from_value(value.clone())
+                .map_err(|error| Error::Invalid(format!("parameter limits is invalid: {error}")))?;
+            if limits.is_empty() {
+                return Err(Error::Invalid(
+                    "parameter limits must declare at least one limit".into(),
+                ));
+            }
+            limits.validate()?;
+            Ok(limits)
+        }
     }
 }
 
@@ -220,6 +237,7 @@ fn parse_run(params: &Value) -> Result<(String, RunOptions)> {
         cache: opt_bool(params, "cache", true)?,
         grant: opt_bool(params, "grant", false)?,
         job_id: opt_job_id(params)?,
+        limits: opt_limits(params)?,
     };
     Ok((action, options))
 }

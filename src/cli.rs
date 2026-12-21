@@ -37,6 +37,11 @@ run options:
   --grant                      provision missing grants before running
   --no-cache                   ignore cached outputs and run again
   --timeout-ms N               override the action timeout for this attempt
+  --cpu-seconds N              RLIMIT_CPU ceiling for the job
+  --memory-bytes N             RLIMIT_AS ceiling for the job
+  --file-size-bytes N          RLIMIT_FSIZE ceiling for the job
+  --open-files N               RLIMIT_NOFILE ceiling for the job
+  --processes N                RLIMIT_NPROC ceiling for the job
   --job-id ID                  choose the Weft job id
   --json                       emit machine-readable JSON
 
@@ -412,6 +417,7 @@ fn command_run(resolved: &Resolved, run: &RunArgs, out: &mut dyn Write) -> Resul
         cache: run.cache,
         grant: run.grant,
         job_id: run.job_id.clone(),
+        limits: run.limits.clone(),
     };
     let graph = client.graph(&run.action)?;
     if graph.nodes.len() > 1 {

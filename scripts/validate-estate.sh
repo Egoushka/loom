@@ -12,7 +12,7 @@ action="$1"
 shift
 loom_bin="${LOOM_BIN:-target/debug/loom}"
 if [ ! -x "$loom_bin" ]; then
-  cargo build --offline --quiet --bin loom
+  cargo build --locked --quiet --bin loom
 fi
 for repo in "$@"; do
   repo=$(cd "$repo" && pwd)

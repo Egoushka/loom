@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 use weft::capability::CapabilityRequest;
 use weft::hash::sha256_hex;
-use weft::scheduler::{is_valid_environment_name, EnvironmentBinding};
+use weft::scheduler::{is_valid_environment_name, EnvironmentBinding, ResourceLimits};
 
 const BUDGET_KINDS: &[&str] = &["spend.usd", "time.seconds", "spend.charge"];
 
@@ -51,6 +51,8 @@ pub struct Action {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<ResourceLimits>,
 }
 
 impl Action {
@@ -150,6 +152,17 @@ fn validate_action(
             "action {} timeoutSeconds must be positive",
             action.name
         )));
+    }
+    if let Some(limits) = &action.limits {
+        if limits.is_empty() {
+            return Err(Error::Manifest(format!(
+                "action {} limits must declare at least one limit",
+                action.name
+            )));
+        }
+        limits
+            .validate()
+            .map_err(|error| Error::Manifest(format!("action {} limits: {error}", action.name)))?;
     }
     if let Some(cwd) = &action.cwd {
         validate_relative_path(cwd)

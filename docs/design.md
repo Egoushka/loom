@@ -113,6 +113,10 @@ Loom builds a Weft `JobSpec`:
   clears inherited variables before applying declared bindings plus `PATH`
 - `timeout_ms` from `--timeout-ms` or `timeoutSeconds * 1000`
 - `sandbox` from `--sandbox` (default `auto`)
+- `limits` from the action's `limits` object, with any runtime
+  `--cpu-seconds`/`--memory-bytes`/`--file-size-bytes`/`--open-files`/`--processes`
+  (daemon `limits` parameter) overriding matching fields; limits are POSIX
+  rlimits applied in the child before exec and do not change action keys
 - one attempt, no retry backoff (retry policy is not part of the action
   contract in v1)
 

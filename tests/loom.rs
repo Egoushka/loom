@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use weft::sandbox::SandboxMode;
-use weft::scheduler::JobState;
+use weft::scheduler::{JobState, ResourceLimits};
 
 fn manifest(actions: Value, capabilities: Value) -> Value {
     json!({
@@ -263,6 +263,9 @@ fn manifest_validation_rejects_bad_actions() {
         json!({ "name": "cache", "command": ["sh"], "inputs": [], "purity": "pure", "cache": "always" }),
         json!({ "name": "proof", "command": ["sh"], "inputs": [], "purity": "pure", "proof": "maybe" }),
         json!({ "name": "timeout", "command": ["sh"], "inputs": [], "purity": "pure", "timeoutSeconds": 0 }),
+        json!({ "name": "empty-limits", "command": ["sh"], "inputs": [], "purity": "pure", "limits": {} }),
+        json!({ "name": "zero-limit", "command": ["sh"], "inputs": [], "purity": "pure", "limits": { "openFiles": 0 } }),
+        json!({ "name": "unknown-limit", "command": ["sh"], "inputs": [], "purity": "pure", "limits": { "bogus": 1 } }),
     ];
     for action in cases {
         let document = manifest(json!([action]), json!({}));
@@ -274,6 +277,61 @@ fn manifest_validation_rejects_bad_actions() {
     let action = build_action("printf ok");
     let duplicate = manifest(json!([action.clone(), action]), workspace_capabilities());
     assert!(Manifest::parse(&serde_json::to_string(&duplicate).unwrap()).is_err());
+}
+
+#[test]
+fn resource_limits_parse_and_apply() {
+    let dir = tempdir().unwrap();
+    let document = manifest(
+        json!([
+            {
+                "name": "limited",
+                "command": ["sh", "-c", "mkdir -p out; dd if=/dev/zero of=out/big bs=1024 count=8"],
+                "inputs": [],
+                "outputs": ["out/**"],
+                "purity": "effectful",
+                "cache": "none",
+                "limits": { "fileSizeBytes": 1024 }
+            },
+            {
+                "name": "fds",
+                "command": ["sh", "-c", "i=3; while [ $i -lt 64 ]; do eval \"exec $i</dev/null\"; i=$((i+1)); done"],
+                "inputs": [],
+                "outputs": [],
+                "purity": "effectful",
+                "cache": "none"
+            }
+        ]),
+        json!({}),
+    );
+    let (mut workbench, repo) = open_workbench(dir.path(), &document);
+    fs::write(repo.join("src/a.txt"), "hello\n").unwrap();
+    let summary = workbench
+        .run_action(
+            "limited",
+            RunOptions {
+                sandbox: SandboxMode::None,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(!summary.ok);
+    assert_eq!(summary.state, "failed");
+    let summary = workbench
+        .run_action(
+            "fds",
+            RunOptions {
+                sandbox: SandboxMode::None,
+                limits: ResourceLimits {
+                    open_files: Some(16),
+                    ..ResourceLimits::default()
+                },
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(!summary.ok);
+    assert_eq!(summary.state, "failed");
 }
 
 #[test]

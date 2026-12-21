@@ -1,6 +1,7 @@
 use crate::error::{Error, Result};
 use std::path::PathBuf;
 use weft::sandbox::SandboxMode;
+use weft::scheduler::ResourceLimits;
 
 #[derive(Clone, Debug, Default)]
 pub struct GlobalOptions {
@@ -20,6 +21,7 @@ pub struct RunArgs {
     pub cache: bool,
     pub grant: bool,
     pub job_id: Option<String>,
+    pub limits: ResourceLimits,
     pub json: bool,
 }
 
@@ -160,6 +162,7 @@ fn parse_run(rest: &[String]) -> Result<RunArgs> {
     let mut action: Option<String> = None;
     let mut sandbox = SandboxMode::Auto;
     let mut timeout_ms = None;
+    let mut limits = ResourceLimits::default();
     let mut cache = true;
     let mut grant = false;
     let mut job_id = None;
@@ -181,6 +184,36 @@ fn parse_run(rest: &[String]) -> Result<RunArgs> {
                     return Err(Error::Invalid("--timeout-ms must be positive".to_string()));
                 }
                 timeout_ms = Some(parsed);
+            }
+            "--cpu-seconds" => {
+                limits.cpu_seconds = Some(parse_positive(
+                    &take_value(rest, &mut index, "--cpu-seconds")?,
+                    "--cpu-seconds",
+                )?);
+            }
+            "--memory-bytes" => {
+                limits.memory_bytes = Some(parse_positive(
+                    &take_value(rest, &mut index, "--memory-bytes")?,
+                    "--memory-bytes",
+                )?);
+            }
+            "--file-size-bytes" => {
+                limits.file_size_bytes = Some(parse_positive(
+                    &take_value(rest, &mut index, "--file-size-bytes")?,
+                    "--file-size-bytes",
+                )?);
+            }
+            "--open-files" => {
+                limits.open_files = Some(parse_positive(
+                    &take_value(rest, &mut index, "--open-files")?,
+                    "--open-files",
+                )?);
+            }
+            "--processes" => {
+                limits.processes = Some(parse_positive(
+                    &take_value(rest, &mut index, "--processes")?,
+                    "--processes",
+                )?);
             }
             "--job-id" => {
                 job_id = Some(take_value(rest, &mut index, "--job-id")?);
@@ -204,6 +237,26 @@ fn parse_run(rest: &[String]) -> Result<RunArgs> {
             other if other.starts_with("--job-id=") => {
                 job_id = Some(other["--job-id=".len()..].to_string());
             }
+            other if other.starts_with("--cpu-seconds=") => {
+                let value = &other["--cpu-seconds=".len()..];
+                limits.cpu_seconds = Some(parse_positive(value, "--cpu-seconds")?);
+            }
+            other if other.starts_with("--memory-bytes=") => {
+                let value = &other["--memory-bytes=".len()..];
+                limits.memory_bytes = Some(parse_positive(value, "--memory-bytes")?);
+            }
+            other if other.starts_with("--file-size-bytes=") => {
+                let value = &other["--file-size-bytes=".len()..];
+                limits.file_size_bytes = Some(parse_positive(value, "--file-size-bytes")?);
+            }
+            other if other.starts_with("--open-files=") => {
+                let value = &other["--open-files=".len()..];
+                limits.open_files = Some(parse_positive(value, "--open-files")?);
+            }
+            other if other.starts_with("--processes=") => {
+                let value = &other["--processes=".len()..];
+                limits.processes = Some(parse_positive(value, "--processes")?);
+            }
             other if other.starts_with('-') => {
                 return Err(Error::Invalid(format!("unknown option {other:?}")));
             }
@@ -225,8 +278,19 @@ fn parse_run(rest: &[String]) -> Result<RunArgs> {
         cache,
         grant,
         job_id,
+        limits,
         json,
     })
+}
+
+fn parse_positive(value: &str, name: &str) -> Result<u64> {
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| Error::Invalid(format!("{name} must be an integer: {value:?}")))?;
+    if parsed == 0 {
+        return Err(Error::Invalid(format!("{name} must be positive")));
+    }
+    Ok(parsed)
 }
 
 pub fn parse(tokens: &[String]) -> Result<Cli> {
