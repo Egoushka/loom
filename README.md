@@ -29,6 +29,15 @@ cat examples/hello/out/hello.txt
 ./target/debug/loom --manifest examples/hello/keel.json --dir /tmp/loom-quickstart proof build
 ```
 
+### Install a release
+
+Prebuilt Linux x86_64, Linux arm64 and macOS arm64 archives are attached to each [release](https://github.com/Egoushka/loom/releases). Its `install.sh` downloads the archive for your platform and verifies its checksum:
+
+```sh
+curl -fsSL https://github.com/Egoushka/loom/releases/latest/download/install.sh -o /tmp/loom-install.sh
+sh /tmp/loom-install.sh
+```
+
 ## What it does
 
 Loom is a console-first work OS shell over the Weft kernel. It turns Keel `keel/v1` manifests into reproducible actions: content trees and cache keys, capability-gated Weft jobs, content-addressed outputs, and signed proof records.
