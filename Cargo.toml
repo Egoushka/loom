@@ -1,6 +1,6 @@
 [package]
 name = "loom"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Loom: console-first work OS shell over Weft; runs Keel actions with content cache and signed proofs"
