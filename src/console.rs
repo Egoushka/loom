@@ -10,6 +10,7 @@ console commands:
   requires <action> [--json]
   grant <action> [--json]
   run <action> [--sandbox MODE] [--grant] [--no-cache] [--json]
+  solve <request.json> [--grant] [--no-cache] [--json]
   proof <action> [--json]
   verify <record> [--json]
   status [--json]

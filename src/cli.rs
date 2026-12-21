@@ -1,13 +1,15 @@
-use crate::args::{Cli, Command, GlobalOptions, RunArgs};
+use crate::args::{Cli, Command, GlobalOptions, RunArgs, SolveArgs};
 use crate::client::Client;
 use crate::console;
 use crate::error::{Error, Result};
 use crate::ops::{GrantResponse, PlanView, ProofView, RequirementView};
 use crate::proof::VerifiedProof;
+use crate::solve::{SolveRequest, SolveSummary};
 use crate::workbench::{CacheState, GraphRunSummary, RunOptions, RunSummary, Workbench};
 use serde_json::Value;
 use std::env;
-use std::io::{self, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use weft::capability::Grant;
 use weft::hash::sha256_hex;
@@ -26,6 +28,8 @@ commands:
   requires ACTION [--json]     list capability requests for an action
   grant ACTION [--json]        provision missing grants for an action
   run ACTION [options]         run an action with content cache and proof
+  solve REQUEST [--json]       run the proof-carrying solve ladder from JSON
+                               (REQUEST is a file path, or - for stdin)
   proof ACTION [--json]        show the latest signed proof for current inputs
   verify RECORD [--json]       verify a signed proof record in CAS
   serve --socket PATH          listen as a Loom daemon for remote clients
@@ -43,6 +47,11 @@ run options:
   --open-files N               RLIMIT_NOFILE ceiling for the job
   --processes N                RLIMIT_NPROC ceiling for the job
   --job-id ID                  choose the Weft job id
+  --json                       emit machine-readable JSON
+
+solve options:
+  --grant                      provision missing grants for action rungs and verifiers
+  --no-cache                   bypass the accepted-solve cache
   --json                       emit machine-readable JSON
 
 global options:
@@ -438,6 +447,100 @@ fn command_run(resolved: &Resolved, run: &RunArgs, out: &mut dyn Write) -> Resul
     Ok(if summary.ok { 0 } else { 1 })
 }
 
+fn command_solve(resolved: &Resolved, args: &SolveArgs, out: &mut dyn Write) -> Result<i32> {
+    let text = if args.request == "-" {
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text)?;
+        text
+    } else {
+        fs::read_to_string(&args.request)
+            .map_err(|error| Error::Invalid(format!("cannot read solve request: {error}")))?
+    };
+    let mut request: SolveRequest = serde_json::from_str(&text)
+        .map_err(|error| Error::Invalid(format!("solve request is invalid: {error}")))?;
+    if args.grant {
+        request.grant = true;
+    }
+    if args.no_cache {
+        request.cache = false;
+    }
+    let mut client = connect(resolved)?;
+    let summary = client.solve(&request)?;
+    if args.json {
+        print_json(out, &summary)?;
+    } else {
+        write_solve_summary(out, &summary)?;
+    }
+    Ok(if summary.accepted { 0 } else { 1 })
+}
+
+fn write_solve_summary(out: &mut dyn Write, summary: &SolveSummary) -> Result<()> {
+    writeln!(out, "solve: {}", summary.solve_id)?;
+    writeln!(out, "task: {}", summary.task)?;
+    writeln!(
+        out,
+        "accepted: {}{}",
+        summary.accepted,
+        summary
+            .accepted_rung
+            .as_ref()
+            .map(|rung| format!(" ({rung})"))
+            .unwrap_or_default()
+    )?;
+    if let Some(answer) = &summary.answer {
+        writeln!(out, "answer: {answer}")?;
+    }
+    let cache = match summary.cache_state {
+        CacheState::Hit => "hit",
+        CacheState::Miss => "miss",
+        CacheState::Disabled => "disabled",
+    };
+    writeln!(out, "cache: {cache}")?;
+    writeln!(
+        out,
+        "cost: ${:.6} (model calls {}, latency {:.1} ms)",
+        summary.cost_usd, summary.model_calls, summary.latency_ms
+    )?;
+    writeln!(
+        out,
+        "privacy: {} / {}",
+        summary.privacy.label, summary.privacy.egress
+    )?;
+    writeln!(out, "verifier: {}", summary.verifier)?;
+    for rung in &summary.rungs {
+        write!(
+            out,
+            "rung: {}:{} [{}] role={} model={} score={:.4} cost=${:.6} latency={:.1}ms",
+            rung.kind,
+            rung.name,
+            rung.status,
+            rung.role,
+            rung.model,
+            rung.score,
+            rung.cost_usd,
+            rung.latency_ms
+        )?;
+        if let Some(reason) = &rung.reason {
+            write!(out, " - {reason}")?;
+        }
+        writeln!(out)?;
+    }
+    writeln!(
+        out,
+        "proof: {} (digest {})",
+        summary.proof.record, summary.proof.digest
+    )?;
+    writeln!(
+        out,
+        "trace: {} (record {}, digest {})",
+        summary.trace.id, summary.trace.record, summary.trace.digest
+    )?;
+    if let Some(error) = &summary.error {
+        writeln!(out, "error: {error}")?;
+    }
+    Ok(())
+}
+
 fn command_proof(
     resolved: &Resolved,
     action: &str,
@@ -583,6 +686,7 @@ fn execute_inner(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i
                 }
                 Command::Grant { action, json } => command_grant(&resolved, action, *json, out),
                 Command::Run(run) => command_run(&resolved, run, out),
+                Command::Solve(solve) => command_solve(&resolved, solve, out),
                 Command::Proof { action, json } => command_proof(&resolved, action, *json, out),
                 Command::Verify { record, json } => command_verify(&resolved, record, *json, out),
                 Command::Serve { socket, token_file } => {

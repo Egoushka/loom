@@ -330,6 +330,14 @@ pub fn dispatch(workbench: &mut Workbench, op: &str, params: Value) -> Result<Va
             let verified = workbench.verify_record(&record)?;
             Ok(serde_json::to_value(verified)?)
         }
+        "solve" => {
+            let request: crate::solve::SolveRequest =
+                serde_json::from_value(params).map_err(|error| {
+                    Error::Invalid(format!("parameter solve request is invalid: {error}"))
+                })?;
+            let summary = crate::solve::execute(workbench, request)?;
+            Ok(serde_json::to_value(summary)?)
+        }
         other => Err(Error::Invalid(format!("unknown operation {other}"))),
     }
 }

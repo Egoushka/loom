@@ -26,6 +26,14 @@ pub struct RunArgs {
 }
 
 #[derive(Clone, Debug)]
+pub struct SolveArgs {
+    pub request: String,
+    pub json: bool,
+    pub grant: bool,
+    pub no_cache: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum Command {
     Init {
         json: bool,
@@ -50,6 +58,7 @@ pub enum Command {
         json: bool,
     },
     Run(RunArgs),
+    Solve(SolveArgs),
     Proof {
         action: String,
         json: bool,
@@ -283,6 +292,45 @@ fn parse_run(rest: &[String]) -> Result<RunArgs> {
     })
 }
 
+fn parse_solve(rest: &[String]) -> Result<SolveArgs> {
+    let mut request: Option<String> = None;
+    let mut json = false;
+    let mut grant = false;
+    let mut no_cache = false;
+    for token in rest {
+        match token.as_str() {
+            "--json" => json = true,
+            "--grant" => grant = true,
+            "--no-cache" => no_cache = true,
+            "-" => {
+                if request.replace("-".into()).is_some() {
+                    return Err(Error::Invalid(
+                        "expected one solve request path, got an extra argument".into(),
+                    ));
+                }
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::Invalid(format!("unknown solve option {other:?}")));
+            }
+            other => {
+                if request.replace(other.to_string()).is_some() {
+                    return Err(Error::Invalid(format!(
+                        "expected one solve request path, got an extra argument {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+    let request = request
+        .ok_or_else(|| Error::Invalid("solve needs a request path or - for stdin".into()))?;
+    Ok(SolveArgs {
+        request,
+        json,
+        grant,
+        no_cache,
+    })
+}
+
 fn parse_positive(value: &str, name: &str) -> Result<u64> {
     let parsed: u64 = value
         .parse()
@@ -395,6 +443,7 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
             Command::Grant { action, json }
         }
         "run" => Command::Run(parse_run(rest)?),
+        "solve" => Command::Solve(parse_solve(rest)?),
         "proof" => {
             let (action, json) = single_positional_with_json(rest, "action")?;
             Command::Proof { action, json }

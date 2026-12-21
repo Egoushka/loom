@@ -83,7 +83,7 @@ pub fn serve_with_token(
         },
         "protocol": "loom/v1",
         "auth": token.is_some(),
-        "operations": ["status", "plan", "graph", "requires", "grant", "run", "proof", "verify"],
+        "operations": ["status", "plan", "graph", "requires", "grant", "run", "solve", "proof", "verify"],
     });
     writeln!(out, "{}", serde_json::to_string(&announce)?)?;
     out.flush()?;

@@ -18,6 +18,7 @@ pub enum Error {
     Manifest(String),
     Tree(String),
     Proof(String),
+    Adapter(String),
 }
 
 impl Display for Error {
@@ -37,6 +38,7 @@ impl Display for Error {
             Error::Manifest(message) => write!(f, "manifest: {message}"),
             Error::Tree(message) => write!(f, "tree: {message}"),
             Error::Proof(message) => write!(f, "proof: {message}"),
+            Error::Adapter(message) => write!(f, "adapter: {message}"),
         }
     }
 }
@@ -55,6 +57,7 @@ impl Error {
             Error::Manifest(_) => "manifest",
             Error::Tree(_) => "tree",
             Error::Proof(_) => "proof",
+            Error::Adapter(_) => "adapter",
         }
     }
 }
