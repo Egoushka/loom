@@ -34,8 +34,9 @@ keel.json ──▶ Manifest validation ──▶ content tree digest
 ```
 
 Loom depends only on public Weft modules (`Kernel`, `executor::execute_job`,
-`capability`, `hash`, `sign`, `cas`, `scheduler`, `sandbox`) and on Keel's
-documented JSON contracts. It does not write Weft event payloads directly.
+`capability`, `hash`, `models`, `sign`, `cas`, `scheduler`, `sandbox`) and on
+Keel's documented JSON contracts. It records model-registry and trace events
+through public kernel operations rather than hand-writing event payloads.
 
 ## Manifest loading and validation
 
@@ -326,8 +327,12 @@ schema (actor/role, task digests, decision source and score, outcome, privacy,
 provenance) and verify with `keel contract validate` / `keel contract verify`.
 Floating-point fields in signed documents are rounded to six decimal places
 before signing so serde_json's parser cannot drift a digest by one ULP on
-reload. `loom solve --json` prints the summary; non-zero exit status means the
-task was not accepted.
+reload. Each solve also calls Weft's `Kernel::record_trace` with the same
+rounded values, role/model/source, verification outcome, prompt and proof
+digests, trace digest, and privacy labels, appending a signed `trace.recorded`
+event so Foundry and Sentinel can consume verified traces from the Weft log.
+`loom solve --json` prints the summary; non-zero exit status means the task was
+not accepted.
 
 ## Open design questions
 
