@@ -258,6 +258,77 @@ is deterministic and the integration test inspects newc entries, static ELF
 program headers, the manifest, gzip output, and the SHA-256 sidecar. A live
 QEMU boot remains to be exercised on a host with QEMU and a kernel image.
 
+## Solve ladder
+
+`loom solve REQUEST.json` (or `-` for stdin) runs a task through an ordered
+ladder of cheap rungs and stops at the first verified answer. The request is a
+camelCase JSON document:
+
+```json
+{
+  "task": "math",
+  "input": "what is three plus four?",
+  "privacy": { "label": "local", "egress": "approved" },
+  "budget": { "maxUsd": 0.25, "maxModelCalls": 2, "maxLatencyMs": 5000 },
+  "verifier": { "kind": "equals", "expected": "7" },
+  "rungs": [
+    { "kind": "action", "action": "add", "outputPath": "out/answer.txt" },
+    { "kind": "retrieve", "libraryPath": "library.jsonl", "minScore": 0.4 },
+    { "kind": "reflex", "name": "scout", "endpoint": "http://127.0.0.1:8080/infer" },
+    { "kind": "model", "name": "conductor", "model": "flagship", "endpoint": "http://127.0.0.1:8080/infer" },
+    { "kind": "teacher", "name": "teacher", "endpoint": "http://127.0.0.1:8080/infer", "estimatedCostUsd": 0.05 }
+  ]
+}
+```
+
+`cache` defaults to `true` and `grant` to `false`; `--no-cache` and `--grant`
+override them from the CLI. Rung kinds are:
+
+- `action`: runs a manifest action with the solve input written to
+  `.loom/managed/input.txt`. The action must declare that managed path in its
+  `inputs` so its action key binds the input. `outputPath`, when present, must
+  match a declared output and is read as the candidate answer.
+- `retrieve`: lexical lookup over a JSONL library (`{task,text,answer}` lines).
+  The default library is `<state>/loom/library.jsonl`; `minScore` defaults to
+  `0.5`.
+- `reflex`, `model`, `teacher`: local HTTP JSON adapters. Requests carry
+  `task`, `input`, `kind`, `role`, `model`, `privacy`, and
+  `budgetRemainingUsd`; responses accept `answer`, `score`, `abstain` (alias
+  `abstained`), `costUsd`, `tokensIn`, `tokensOut`, and `model`. Only
+  `http://` endpoints are accepted, and `host`-rank egress resolves to loopback
+  only. Approved egress requires an explicit `estimatedCostUsd`.
+
+Verifiers are `equals` (`expected`), `contains` (`needle`), `json`
+(`requiredKeys`), `numeric` (`expected`, optional `tolerance`), and `action`
+(`action` must declare `.loom/managed/candidate.txt` in its `inputs`). Every
+rung's candidate is verified; a failed candidate escalates to the next rung.
+A rung whose score is below `minScore` is recorded as `below_threshold` and
+escalates without being verified.
+
+Privacy labels cap egress (`confidential` and `private` cap at `none`, `local`
+at `host`, `public` at the requested allowance). A rung whose required egress
+exceeds the effective allowance is skipped before any call. Budgets are checked
+before and after each adapter call; paid rungs above the remaining `maxUsd`,
+missing/zero `maxModelCalls` headroom, and elapsed `maxLatencyMs` are skipped or
+stopped. All skips and rejections are recorded in the result.
+
+An accepted solve is cached by a digest of the task, input digest, filtered
+workspace tree, verifier digest, pipeline digest (manifest, rung specs, and
+library contents), and effective privacy. Managed files are excluded from the
+tree digest and cleaned up around runs. On a cache hit Loom returns the stored
+answer and existing solve proof without rerunning any rung.
+
+Every solve publishes two signed artifacts in CAS and two JSONL indexes under
+`<state>/loom/`: a `loom/v1/solve-proof` body wrapped in Weft's manifest
+envelope (`solves.jsonl`), and a Keel `trace/v1` document (`traces.jsonl`)
+signed with `keel/v1/trace\n<digest>`. Trace bodies conform to Keel's trace
+schema (actor/role, task digests, decision source and score, outcome, privacy,
+provenance) and verify with `keel contract validate` / `keel contract verify`.
+Floating-point fields in signed documents are rounded to six decimal places
+before signing so serde_json's parser cannot drift a digest by one ULP on
+reload. `loom solve --json` prints the summary; non-zero exit status means the
+task was not accepted.
+
 ## Open design questions
 
 - Action-level scheduling across concurrent graph runs on top of Weft's

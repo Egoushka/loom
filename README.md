@@ -40,7 +40,7 @@ sh /tmp/loom-install.sh
 
 ## What it does
 
-Loom is a console-first work OS shell over the Weft kernel. It turns Keel `keel/v1` manifests into reproducible actions: content trees and cache keys, capability-gated Weft jobs, content-addressed outputs, and signed proof records.
+Loom is a console-first work OS shell over the Weft kernel. It turns Keel `keel/v1` manifests into reproducible actions: content trees and cache keys, capability-gated Weft jobs, content-addressed outputs, and signed proof records. It also runs a `solve` ladder that tries compiled actions, the library, local reflex/model adapters, and a teacher in order, verifying every candidate and emitting a signed solve proof plus a Keel `trace/v1` record.
 
 Loom is not a desktop GUI. It is the runtime layer that proves the contract between a manifest, the kernel, and a verdict, plus a minimal work-only appliance artifact around it. A local daemon exposes the same operations to remote CLI and console clients over a Unix socket.
 

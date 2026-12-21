@@ -5,6 +5,7 @@
 use crate::error::{Error, Result};
 use crate::ops::{self, GrantResponse, GraphView, PlanView, ProofView, RequirementView};
 use crate::proof::VerifiedProof;
+use crate::solve::{SolveRequest, SolveSummary};
 use crate::workbench::{GraphRunSummary, RunOptions, RunSummary, Workbench};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -159,6 +160,10 @@ impl Client {
 
     pub fn verify(&mut self, record: &str) -> Result<VerifiedProof> {
         decode(self.call("verify", json!({ "record": record }))?)
+    }
+
+    pub fn solve(&mut self, request: &SolveRequest) -> Result<SolveSummary> {
+        decode(self.call("solve", serde_json::to_value(request)?)?)
     }
 }
 
