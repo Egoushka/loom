@@ -1,6 +1,17 @@
 # Changelog
 
 
+## v0.2.0 (2026-12-21)
+
+### Features
+- **loom:** Add verified solve ladder with signed proof and trace (#7)
+- **solve:** Record signed trace metadata in Weft events (#8)
+
+### Other
+- Install from releases and verify the published binary (#6)
+
+
+
 ## v0.1.0 (2026-12-21)
 
 ### Features
