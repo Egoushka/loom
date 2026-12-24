@@ -1438,7 +1438,7 @@ fn daemon_status_and_plans_stay_responsive_while_a_run_holds_the_lock() {
     let document = manifest(
         json!([{
             "name": "slow",
-            "command": ["sh", "-c", "sleep 3; mkdir -p out && printf done > out/result.txt"],
+            "command": ["sh", "-c", "i=0; while [ ! -e release ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; mkdir -p out && printf done > out/result.txt"],
             "inputs": ["src/**"],
             "outputs": ["out/**"],
             "purity": "effectful",
@@ -1479,16 +1479,12 @@ fn daemon_status_and_plans_stay_responsive_while_a_run_holds_the_lock() {
         .spawn()
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // The job runs until this test writes `release`, so an answer that shows it running was given while the run held the lock,
+    // however busy the machine is. A call that waited for the run would come back after the job's own 60 s limit, with it finished.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut saw_running = false;
     while Instant::now() < deadline {
-        let started = Instant::now();
         let status = weft::protocol::call_value(&daemon.socket, "status", json!({})).unwrap();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "status blocked for {elapsed:?}"
-        );
         if status["jobs"]["running"] == 1 {
             saw_running = true;
             assert_eq!(status["jobs"]["queued"], 0);
@@ -1498,19 +1494,19 @@ fn daemon_status_and_plans_stay_responsive_while_a_run_holds_the_lock() {
     }
     assert!(saw_running, "status never observed the running job");
 
-    let started = Instant::now();
     let plan =
         weft::protocol::call_value(&daemon.socket, "plan", json!({ "action": "slow" })).unwrap();
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "plan blocked while run was active"
-    );
     assert_eq!(plan["action"], "slow");
-    let started = Instant::now();
     let graph =
         weft::protocol::call_value(&daemon.socket, "graph", json!({ "action": "slow" })).unwrap();
-    assert!(started.elapsed() < Duration::from_millis(500));
     assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+
+    let status = weft::protocol::call_value(&daemon.socket, "status", json!({})).unwrap();
+    assert_eq!(
+        status["jobs"]["running"], 1,
+        "plan or graph waited for the run to finish"
+    );
+    fs::write(repo.join("release"), "").unwrap();
 
     let output = run_child.wait_with_output().unwrap();
     assert!(
