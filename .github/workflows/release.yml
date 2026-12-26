@@ -13,8 +13,10 @@ permissions:
   attestations: write
 jobs:
   release:
-    uses: Egoushka/ci/.github/workflows/release-binary-rust.yml@v1
-    secrets: inherit
+    uses: Egoushka/ci/.github/workflows/release-binary-rust.yml@3a6c0635ca975ea78caa5b64f59977b9ee3766dc
     with:
       tag: ${{ inputs.tag }}
+      ci-ref: 3a6c0635ca975ea78caa5b64f59977b9ee3766dc
+      # Temporary: a package that does not exist, so no build of this run can produce anything to publish.
+      package: "does-not-exist"
       binary: "loom"
