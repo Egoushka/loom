@@ -1,6 +1,7 @@
-# README system (Egoushka/ci readme-kit): the banner, the promise line and the demo are drawn from this file.
+# README system (Egoushka/ci readme-kit): the welcome picture's text, the promise line and the demo come from this file.
 name = "loom"
 promise = "Loom runs Keel action graphs over the Weft kernel with content caching, signed proofs, a Unix-socket daemon and a minimal work-only appliance."
+welcome = "A loom weaves a cloth that reads HELLO, LOOM. First run: weave, cache miss. Second run: the finished cloth comes off the shelf, cache hit, with a signed seal that proves what made it."
 kind = "library"
 tags = ["Rust", "CLI", "daemon", "reproducible builds", "appliance"]
 

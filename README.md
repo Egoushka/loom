@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/banner-dark.svg">
-  <img alt="loom: Loom runs Keel action graphs over the Weft kernel with content caching, signed proofs, a Unix-socket daemon and a minimal work-only appliance." src=".github/readme/banner-light.svg" width="100%">
+  <source media="(max-width: 600px)" srcset=".github/readme/welcome-phone.svg">
+  <img alt="A loom weaves a cloth that reads HELLO, LOOM. First run: weave, cache miss. Second run: the finished cloth comes off the shelf, cache hit, with a signed seal that proves what made it." src=".github/readme/welcome.svg" width="100%">
 </picture>
 
 <p>
