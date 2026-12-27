@@ -1,0 +1,18 @@
+{
+  "task": "factor",
+  "input": "10403",
+  "verifier": {
+    "kind": "action",
+    "action": "check"
+  },
+  "rungs": [
+    {
+      "kind": "action",
+      "action": "quick"
+    },
+    {
+      "kind": "action",
+      "action": "search"
+    }
+  ]
+}

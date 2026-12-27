@@ -1,0 +1,145 @@
+{
+  "keel": "v1",
+  "id": "https://example.org/loom/factor",
+  "name": "factor",
+  "version": "0.1.0",
+  "summary": "Split a number into two factors: cheap try first, checked before it is accepted.",
+  "types": {
+    "WholeNumber": {
+      "description": "A whole number to split.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "n"
+        ],
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 4
+          }
+        }
+      }
+    },
+    "Factors": {
+      "description": "Two factors above 1 that multiply to the number.",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "a",
+          "b"
+        ],
+        "properties": {
+          "a": {
+            "type": "integer",
+            "minimum": 2
+          },
+          "b": {
+            "type": "integer",
+            "minimum": 2
+          }
+        }
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "factor",
+      "summary": "Split a number into two factors.",
+      "description": "The shape of the task; loom solve runs the actions below.",
+      "input": "WholeNumber",
+      "output": "Factors",
+      "purity": "pure",
+      "idempotent": true,
+      "bindings": [
+        {
+          "kind": "cli",
+          "command": [
+            "factor"
+          ],
+          "inputMode": "stdin-json"
+        }
+      ]
+    }
+  ],
+  "capabilities": {
+    "workspace.read": {
+      "kind": "fs.read",
+      "scope": "$workspace"
+    },
+    "workspace.exec": {
+      "kind": "process.exec",
+      "scope": "$workspace"
+    }
+  },
+  "actions": [
+    {
+      "name": "quick",
+      "summary": "Try small primes only.",
+      "command": [
+        "sh",
+        "src/quick.sh"
+      ],
+      "cwd": ".",
+      "inputs": [
+        "src/quick.sh",
+        ".loom/managed/input.txt"
+      ],
+      "outputs": [],
+      "purity": "pure",
+      "cache": "content",
+      "proof": "required",
+      "requires": [
+        "workspace.read",
+        "workspace.exec"
+      ],
+      "timeoutSeconds": 30
+    },
+    {
+      "name": "search",
+      "summary": "Try every number up to the square root.",
+      "command": [
+        "sh",
+        "src/search.sh"
+      ],
+      "cwd": ".",
+      "inputs": [
+        "src/search.sh",
+        ".loom/managed/input.txt"
+      ],
+      "outputs": [],
+      "purity": "pure",
+      "cache": "content",
+      "proof": "required",
+      "requires": [
+        "workspace.read",
+        "workspace.exec"
+      ],
+      "timeoutSeconds": 30
+    },
+    {
+      "name": "check",
+      "summary": "Multiply the two factors back.",
+      "command": [
+        "sh",
+        "src/check.sh"
+      ],
+      "cwd": ".",
+      "inputs": [
+        "src/check.sh",
+        ".loom/managed/input.txt",
+        ".loom/managed/candidate.txt"
+      ],
+      "outputs": [],
+      "purity": "read",
+      "cache": "none",
+      "proof": "required",
+      "requires": [
+        "workspace.read",
+        "workspace.exec"
+      ],
+      "timeoutSeconds": 30
+    }
+  ]
+}

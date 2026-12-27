@@ -33,6 +33,7 @@
   ],
   "capabilities": {
     "workspace.read": { "kind": "fs.read", "scope": "$workspace" },
+    "workspace.write": { "kind": "fs.write", "scope": "$workspace" },
     "workspace.exec": { "kind": "process.exec", "scope": "$workspace" }
   },
   "actions": [
@@ -46,7 +47,7 @@
       "purity": "pure",
       "cache": "content",
       "proof": "required",
-      "requires": ["workspace.read", "workspace.exec"],
+      "requires": ["workspace.read", "workspace.write", "workspace.exec"],
       "toolchain": ["loom-example@0.1.0"],
       "timeoutSeconds": 30
     }
