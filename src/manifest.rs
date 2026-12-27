@@ -1,4 +1,4 @@
-use crate::canonical::canonical_json;
+use crate::canonical::digest;
 use crate::error::{Error, Result};
 use crate::tree::validate_relative_path;
 use serde::{Deserialize, Serialize};
@@ -7,19 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use weft::capability::CapabilityRequest;
-use weft::hash::sha256_hex;
+/// A manifest capability is exactly the request the kernel is asked for.
+pub use weft::capability::CapabilityRequest as CapabilityDef;
 use weft::scheduler::{is_valid_environment_name, EnvironmentBinding, ResourceLimits};
 
 const BUDGET_KINDS: &[&str] = &["spend.usd", "time.seconds", "spend.charge"];
-
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
-pub struct CapabilityDef {
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max: Option<f64>,
-}
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -364,14 +356,7 @@ impl Manifest {
                     action.name
                 ))
             })?;
-            requests.push((
-                alias.clone(),
-                CapabilityRequest {
-                    kind: capability.kind.clone(),
-                    scope: capability.scope.clone(),
-                    max: capability.max,
-                },
-            ));
+            requests.push((alias.clone(), capability.clone()));
         }
         Ok(requests)
     }
@@ -383,6 +368,5 @@ pub fn manifest_digest(raw: &Value) -> Result<String> {
         .cloned()
         .ok_or_else(|| Error::Manifest("manifest must be a JSON object".into()))?;
     body.remove("provenance");
-    let canonical = canonical_json(&Value::Object(body))?;
-    Ok(format!("sha256:{}", sha256_hex(canonical.as_bytes())))
+    digest(&Value::Object(body))
 }

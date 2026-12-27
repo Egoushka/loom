@@ -6,12 +6,12 @@
 use crate::action::plan_action;
 use crate::error::{Error, Result};
 use crate::manifest::Manifest;
-use crate::proof::VerifiedProof;
+use crate::proof::{ManifestRef, VerifiedProof};
 use crate::workbench::{RunOptions, Workbench};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use weft::capability::{CapabilityRequest, Grant};
 use weft::sandbox::SandboxMode;
 use weft::scheduler::{JobState, ResourceLimits};
@@ -24,20 +24,12 @@ pub struct RequirementView {
     pub max: Option<f64>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ManifestView {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub digest: String,
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanView {
     pub action: String,
     pub summary: Option<String>,
-    pub manifest: ManifestView,
+    pub manifest: ManifestRef,
     pub key: String,
     pub tree: String,
     pub key_fields: Value,
@@ -155,54 +147,38 @@ pub fn requirement_views(requirements: &[(String, CapabilityRequest)]) -> Vec<Re
         .collect()
 }
 
-fn manifest_view(manifest: &Manifest) -> ManifestView {
-    ManifestView {
-        id: manifest.id.clone(),
-        name: manifest.name.clone(),
-        version: manifest.version.clone(),
-        digest: manifest.digest.clone(),
-    }
-}
-
-fn plan_view(manifest: &Manifest, action_name: &str, workspace: &Path) -> Result<PlanView> {
-    let workspace = if workspace.exists() {
+/// The workspace with symlinks resolved, when it exists.
+fn resolved(workspace: &Path) -> Result<PathBuf> {
+    Ok(if workspace.exists() {
         fs::canonicalize(workspace)?
     } else {
         workspace.to_path_buf()
-    };
-    let plan = plan_action(manifest, action_name, &workspace)?;
+    })
+}
+
+fn plan_view(manifest: &Manifest, action_name: &str, workspace: &Path) -> Result<PlanView> {
+    let plan = plan_action(manifest, action_name, &resolved(workspace)?)?;
     let requires = requirement_views(&manifest.requirements_for(action_name)?);
-    let cache = plan.action.effective_cache();
-    let proof = plan.action.effective_proof().to_string();
-    let summary = plan.action.summary.clone();
-    let inputs = plan.action.inputs.clone();
-    let outputs = plan.action.outputs.clone();
-    let purity = plan.action.purity.clone();
-    let depends_on = plan.action.depends_on.clone();
+    let action = plan.action;
     Ok(PlanView {
-        action: plan.action.name,
-        summary,
-        manifest: manifest_view(manifest),
+        cache: action.effective_cache(),
+        proof: action.effective_proof().to_string(),
+        action: action.name,
+        summary: action.summary,
+        manifest: ManifestRef::from_manifest(manifest),
         key: plan.key,
         tree: plan.tree,
         key_fields: plan.key_fields,
-        inputs,
-        outputs,
-        purity,
-        cache,
-        proof,
-        depends_on,
+        inputs: action.inputs,
+        outputs: action.outputs,
+        purity: action.purity,
+        depends_on: action.depends_on,
         requires,
     })
 }
 
 fn graph_view(manifest: &Manifest, action_name: &str, workspace: &Path) -> Result<GraphView> {
-    let workspace = if workspace.exists() {
-        fs::canonicalize(workspace)?
-    } else {
-        workspace.to_path_buf()
-    };
-    let graph = crate::graph::plan_graph(manifest, action_name, &workspace)?;
+    let graph = crate::graph::plan_graph(manifest, action_name, &resolved(workspace)?)?;
     let nodes = graph
         .nodes
         .into_iter()
@@ -249,12 +225,7 @@ pub fn status_value(workbench: &Workbench) -> Result<Value> {
     Ok(json!({
         "dir": workbench.state_dir(),
         "workspace": workbench.workspace(),
-        "manifest": {
-            "id": workbench.manifest().id,
-            "name": workbench.manifest().name,
-            "version": workbench.manifest().version,
-            "digest": workbench.manifest().digest,
-        },
+        "manifest": ManifestRef::from_manifest(workbench.manifest()),
         "head": kernel.head(),
         "events": kernel.events().len(),
         "identity": kernel.identity_info(),
@@ -271,31 +242,23 @@ pub fn status_value(workbench: &Workbench) -> Result<Value> {
     }))
 }
 
+/// The operations that need only the manifest and the workspace.
+fn planning_op(manifest: &Manifest, workspace: &Path, op: &str, params: &Value) -> Result<Value> {
+    let action = param_str(params, "action")?;
+    Ok(match op {
+        "plan" => serde_json::to_value(plan_view(manifest, &action, workspace)?)?,
+        "graph" => serde_json::to_value(graph_view(manifest, &action, workspace)?)?,
+        _ => serde_json::to_value(requirement_views(&manifest.requirements_for(&action)?))?,
+    })
+}
+
 /// Dispatch one operation against an open workbench.
 pub fn dispatch(workbench: &mut Workbench, op: &str, params: Value) -> Result<Value> {
     workbench.reload_manifest()?;
     match op {
         "status" => status_value(workbench),
-        "plan" => {
-            let action = param_str(&params, "action")?;
-            Ok(serde_json::to_value(plan_view(
-                workbench.manifest(),
-                &action,
-                workbench.workspace(),
-            )?)?)
-        }
-        "graph" => {
-            let action = param_str(&params, "action")?;
-            Ok(serde_json::to_value(graph_view(
-                workbench.manifest(),
-                &action,
-                workbench.workspace(),
-            )?)?)
-        }
-        "requires" => {
-            let action = param_str(&params, "action")?;
-            let requires = workbench.manifest().requirements_for(&action)?;
-            Ok(serde_json::to_value(requirement_views(&requires))?)
+        "plan" | "graph" | "requires" => {
+            planning_op(workbench.manifest(), workbench.workspace(), op, &params)
         }
         "grant" => {
             let action = param_str(&params, "action")?;
@@ -351,25 +314,8 @@ pub fn dispatch_read_only(
     params: Value,
 ) -> Result<Value> {
     match op {
-        "plan" => {
-            let manifest = Manifest::load(manifest_path)?;
-            let action = param_str(&params, "action")?;
-            Ok(serde_json::to_value(plan_view(
-                &manifest, &action, workspace,
-            )?)?)
-        }
-        "graph" => {
-            let manifest = Manifest::load(manifest_path)?;
-            let action = param_str(&params, "action")?;
-            Ok(serde_json::to_value(graph_view(
-                &manifest, &action, workspace,
-            )?)?)
-        }
-        "requires" => {
-            let manifest = Manifest::load(manifest_path)?;
-            let action = param_str(&params, "action")?;
-            let requires = manifest.requirements_for(&action)?;
-            Ok(serde_json::to_value(requirement_views(&requires))?)
+        "plan" | "graph" | "requires" => {
+            planning_op(&Manifest::load(manifest_path)?, workspace, op, &params)
         }
         other => Err(Error::Invalid(format!(
             "operation {other} requires kernel state"

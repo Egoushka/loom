@@ -1,10 +1,11 @@
 use crate::action::{plan_action, ActionPlan};
 use crate::error::{Error, Result};
 use crate::graph::{graph_digest, plan_graph, GraphDigestNode, GraphPlan};
-use crate::manifest::Manifest;
+use crate::manifest::{Action, Manifest};
+pub use crate::proof::ProofSummary;
 use crate::proof::{
-    self, publish_proof, restore_cache, store_outputs, verify_record, ManifestRef, ProofBody,
-    RunRef, VerifiedProof,
+    self, publish_proof, restore_cache, store_outputs, verify_record, ManifestRef, OutputRef,
+    ProofBody, RunRef, VerifiedProof,
 };
 use crate::tree::{digest_tree, TreeEntry};
 use serde::{Deserialize, Serialize};
@@ -55,14 +56,6 @@ pub struct OutputSummary {
     pub tree: String,
     pub manifest: String,
     pub files: Vec<TreeEntry>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ProofSummary {
-    pub record: String,
-    pub key_id: String,
-    pub digest: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -288,49 +281,14 @@ impl Workbench {
             .job_id
             .clone()
             .unwrap_or_else(|| self.next_job_id(&action.name));
-        let timeout_ms = options.timeout_ms.or_else(|| {
-            action
-                .timeout_seconds
-                .map(|seconds| seconds.saturating_mul(1000))
-        });
-        let declared = action.limits.clone().unwrap_or_default();
-        let limits = ResourceLimits {
-            cpu_seconds: options.limits.cpu_seconds.or(declared.cpu_seconds),
-            memory_bytes: options.limits.memory_bytes.or(declared.memory_bytes),
-            file_size_bytes: options.limits.file_size_bytes.or(declared.file_size_bytes),
-            open_files: options.limits.open_files.or(declared.open_files),
-            processes: options.limits.processes.or(declared.processes),
-        };
-        let spec = JobSpec {
-            id: job_id.clone(),
-            command: action.command.clone(),
-            cwd: action.cwd.clone(),
-            requires: requests,
-            priority: 0,
-            max_attempts: 1,
-            retry_backoff_ms: 0,
-            not_before_ms: None,
-            inputs: action.inputs.clone(),
-            environment: action.environment.clone(),
-            sandbox: options.sandbox,
-            timeout_ms,
-            limits,
-        };
+        let spec = job_spec(job_id.clone(), &action, requests, &options);
         self.kernel.enqueue(spec)?;
         let report = execute_job_with_secrets(&mut self.kernel, &job_id, now_ms(), &self.secrets)?;
         let succeeded = report.state == "succeeded";
 
         let (output_ref, outputs) = if succeeded {
-            let (entries, tree) = digest_tree(&self.workspace, &action.outputs)?;
-            let stored = store_outputs(&self.kernel, &self.workspace, &entries, &tree)?;
-            (
-                Some(stored.clone()),
-                Some(OutputSummary {
-                    tree,
-                    manifest: stored.manifest,
-                    files: entries,
-                }),
-            )
+            let (stored, summary) = self.record_outputs(&action)?;
+            (Some(stored), Some(summary))
         } else {
             (None, None)
         };
@@ -348,12 +306,7 @@ impl Workbench {
             recorded_at_ms: now_ms(),
         };
         let proof = if action.effective_proof() != "none" {
-            let published = publish_proof(&self.kernel, &self.state_dir, &body)?;
-            Some(ProofSummary {
-                record: published.record,
-                key_id: published.key_id,
-                digest: published.digest,
-            })
+            Some(publish_proof(&self.kernel, &self.state_dir, &body)?)
         } else {
             None
         };
@@ -443,7 +396,20 @@ impl Workbench {
         Ok(proof::load_entries(&self.state_dir)?.len())
     }
 
+    /// Puts the action's declared outputs into CAS.
+    fn record_outputs(&self, action: &Action) -> Result<(OutputRef, OutputSummary)> {
+        let (entries, tree) = digest_tree(&self.workspace, &action.outputs)?;
+        let stored = store_outputs(&self.kernel, &self.workspace, &entries, &tree)?;
+        let summary = OutputSummary {
+            tree,
+            manifest: stored.manifest.clone(),
+            files: entries,
+        };
+        Ok((stored, summary))
+    }
+
     fn summary_from_cache(&self, plan: &ActionPlan, cached: proof::CachedOutput) -> RunSummary {
+        let summary = cached.proof.summary();
         let body = cached.proof.body;
         RunSummary {
             action: plan.action.name.clone(),
@@ -465,11 +431,7 @@ impl Workbench {
                 manifest: cached.manifest,
                 files: cached.files,
             }),
-            proof: Some(ProofSummary {
-                record: cached.proof.record,
-                key_id: cached.proof.key_id,
-                digest: cached.proof.digest,
-            }),
+            proof: Some(summary),
             error: None,
         }
     }
@@ -497,6 +459,43 @@ fn load_manifest(manifest_path: &Path) -> Result<Manifest> {
         )),
         other => other,
     })
+}
+
+/// The kernel job for one attempt: options override what the action declares.
+fn job_spec(
+    id: String,
+    action: &Action,
+    requires: Vec<CapabilityRequest>,
+    options: &RunOptions,
+) -> JobSpec {
+    let timeout_ms = options.timeout_ms.or_else(|| {
+        action
+            .timeout_seconds
+            .map(|seconds| seconds.saturating_mul(1000))
+    });
+    let declared = action.limits.clone().unwrap_or_default();
+    let limits = ResourceLimits {
+        cpu_seconds: options.limits.cpu_seconds.or(declared.cpu_seconds),
+        memory_bytes: options.limits.memory_bytes.or(declared.memory_bytes),
+        file_size_bytes: options.limits.file_size_bytes.or(declared.file_size_bytes),
+        open_files: options.limits.open_files.or(declared.open_files),
+        processes: options.limits.processes.or(declared.processes),
+    };
+    JobSpec {
+        id,
+        command: action.command.clone(),
+        cwd: action.cwd.clone(),
+        requires,
+        priority: 0,
+        max_attempts: 1,
+        retry_backoff_ms: 0,
+        not_before_ms: None,
+        inputs: action.inputs.clone(),
+        environment: action.environment.clone(),
+        sandbox: options.sandbox,
+        timeout_ms,
+        limits,
+    }
 }
 
 fn run_ref(report: &RunReport) -> RunRef {

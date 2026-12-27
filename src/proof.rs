@@ -1,11 +1,12 @@
 use crate::action::action_key;
+use crate::canonical::sha256_ref;
 use crate::error::{Error, Result};
+use crate::jsonl;
 use crate::manifest::{Action, Manifest};
 use crate::tree::{path_matches_patterns, restore_outputs, tree_digest, TreeEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use weft::hash::{sha256_hex, strip_sha256_prefix};
 use weft::sign::{sign_manifest, verify_manifest};
@@ -98,9 +99,10 @@ pub struct IndexEntry {
     pub recorded_at_ms: u64,
 }
 
-#[derive(Serialize, Clone, Debug)]
+/// Where a signed record landed and who signed it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub struct PublishedProof {
+pub struct ProofSummary {
     pub record: String,
     pub key_id: String,
     pub digest: String,
@@ -113,6 +115,16 @@ pub struct VerifiedProof {
     pub record: String,
     pub key_id: String,
     pub digest: String,
+}
+
+impl VerifiedProof {
+    pub fn summary(&self) -> ProofSummary {
+        ProofSummary {
+            record: self.record.clone(),
+            key_id: self.key_id.clone(),
+            digest: self.digest.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -128,98 +140,81 @@ pub fn index_path(state_dir: &Path) -> PathBuf {
 }
 
 pub fn load_entries(state_dir: &Path) -> Result<Vec<IndexEntry>> {
-    let path = index_path(state_dir);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let text = fs::read_to_string(&path)?;
-    let mut entries = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let entry: IndexEntry = serde_json::from_str(line)
-            .map_err(|error| Error::Proof(format!("invalid index line {}: {error}", index + 1)))?;
-        entries.push(entry);
-    }
-    Ok(entries)
+    jsonl::load(&index_path(state_dir), "index")
 }
 
 pub fn append_index(state_dir: &Path, entry: &IndexEntry) -> Result<()> {
-    let path = index_path(state_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut line = serde_json::to_vec(entry)?;
-    line.push(b'\n');
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    file.write_all(&line)?;
-    file.sync_data()?;
-    Ok(())
+    jsonl::append(&index_path(state_dir), entry)
 }
 
-pub fn publish_proof(
-    kernel: &Kernel,
-    state_dir: &Path,
-    body: &ProofBody,
-) -> Result<PublishedProof> {
-    if body.format != PROOF_FORMAT {
-        return Err(Error::Proof(format!(
-            "unsupported proof format {}",
-            body.format
-        )));
-    }
-    if action_key(&body.key_fields)? != body.action_key {
-        return Err(Error::Proof(
-            "action key does not match proof key fields".into(),
-        ));
-    }
-    let body_value = serde_json::to_value(body)?;
-    let envelope = sign_manifest(&body_value, kernel.identity())?;
+/// Signs `body`, stores the envelope in CAS and says where it landed.
+pub(crate) fn write_signed(kernel: &Kernel, body: &Value) -> Result<ProofSummary> {
+    let envelope = sign_manifest(body, kernel.identity())?;
     let bytes = serde_json::to_vec(&envelope)?;
     let hash = kernel.cas().put(&bytes)?;
-    let record = format!("sha256:{hash}");
-    let digest = envelope
-        .get("digest")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let key_id = kernel.identity_info().key_id;
-    append_index(
-        state_dir,
-        &IndexEntry {
-            action_key: body.action_key.clone(),
-            record: record.clone(),
-            ok: body.ok,
-            recorded_at_ms: body.recorded_at_ms,
-        },
-    )?;
-    Ok(PublishedProof {
-        record,
-        key_id,
-        digest,
+    Ok(ProofSummary {
+        record: format!("sha256:{hash}"),
+        key_id: kernel.identity_info().key_id,
+        digest: envelope
+            .get("digest")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
-pub fn verify_record(kernel: &Kernel, record: &str) -> Result<VerifiedProof> {
+/// A signed record that checked out, before its body is parsed.
+pub(crate) struct Signed {
+    pub record: String,
+    pub key_id: String,
+    pub digest: String,
+    pub body: Value,
+}
+
+/// Reads a signed record, checking its name and signature. `what` names the
+/// kind of record in errors.
+pub(crate) fn read_signed(kernel: &Kernel, record: &str, what: &str) -> Result<Signed> {
     let hash = strip_sha256_prefix(record.trim());
     let bytes = kernel
         .cas()
         .get(hash)
-        .map_err(|error| Error::Proof(format!("cannot read proof record {record}: {error}")))?;
+        .map_err(|error| Error::Proof(format!("cannot read {what} record {record}: {error}")))?;
     if sha256_hex(&bytes) != hash {
         return Err(Error::Proof(format!(
-            "proof record {record} bytes do not match their name"
+            "{what} record {record} bytes do not match their name"
         )));
     }
     let envelope: Value = serde_json::from_slice(&bytes)?;
     let verified = verify_manifest(&envelope, None)
-        .map_err(|error| Error::Proof(format!("proof signature failed: {error}")))?;
-    let body_value = envelope
+        .map_err(|error| Error::Proof(format!("{what} signature failed: {error}")))?;
+    let body = envelope
         .get("body")
         .cloned()
-        .ok_or_else(|| Error::Proof("proof envelope has no body".into()))?;
-    let body: ProofBody = serde_json::from_value(body_value)?;
+        .ok_or_else(|| Error::Proof(format!("{what} envelope has no body")))?;
+    Ok(Signed {
+        record: format!("sha256:{hash}"),
+        key_id: verified.key_id,
+        digest: verified.digest,
+        body,
+    })
+}
+
+pub fn publish_proof(kernel: &Kernel, state_dir: &Path, body: &ProofBody) -> Result<ProofSummary> {
+    check_body(body)?;
+    let published = write_signed(kernel, &serde_json::to_value(body)?)?;
+    append_index(
+        state_dir,
+        &IndexEntry {
+            action_key: body.action_key.clone(),
+            record: published.record.clone(),
+            ok: body.ok,
+            recorded_at_ms: body.recorded_at_ms,
+        },
+    )?;
+    Ok(published)
+}
+
+fn check_body(body: &ProofBody) -> Result<()> {
     if body.format != PROOF_FORMAT {
         return Err(Error::Proof(format!(
             "unsupported proof format {}",
@@ -231,11 +226,18 @@ pub fn verify_record(kernel: &Kernel, record: &str) -> Result<VerifiedProof> {
             "action key does not match proof key fields".into(),
         ));
     }
+    Ok(())
+}
+
+pub fn verify_record(kernel: &Kernel, record: &str) -> Result<VerifiedProof> {
+    let signed = read_signed(kernel, record, "proof")?;
+    let body: ProofBody = serde_json::from_value(signed.body)?;
+    check_body(&body)?;
     Ok(VerifiedProof {
         body,
-        record: format!("sha256:{hash}"),
-        key_id: verified.key_id,
-        digest: verified.digest,
+        record: signed.record,
+        key_id: signed.key_id,
+        digest: signed.digest,
     })
 }
 
@@ -271,7 +273,7 @@ pub fn store_outputs(
     }
     for entry in entries {
         let bytes = fs::read(workspace.join(&entry.path))?;
-        let actual = format!("sha256:{}", sha256_hex(&bytes));
+        let actual = sha256_ref(&bytes);
         if actual != entry.hash || bytes.len() as u64 != entry.size {
             return Err(Error::Proof(format!(
                 "output {} changed while it was being recorded",

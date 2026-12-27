@@ -11,6 +11,7 @@
 use crate::auth;
 use crate::error::{Error, Result};
 use crate::ops;
+use crate::proof::ManifestRef;
 use crate::workbench::Workbench;
 use serde_json::json;
 use std::fs;
@@ -75,12 +76,7 @@ pub fn serve_with_token(
         "listening": socket,
         "dir": workbench.state_dir(),
         "workspace": workbench.workspace(),
-        "manifest": {
-            "id": workbench.manifest().id,
-            "name": workbench.manifest().name,
-            "version": workbench.manifest().version,
-            "digest": workbench.manifest().digest,
-        },
+        "manifest": ManifestRef::from_manifest(workbench.manifest()),
         "protocol": "loom/v1",
         "auth": token.is_some(),
         "operations": ["status", "plan", "graph", "requires", "grant", "run", "solve", "proof", "verify"],
@@ -141,38 +137,26 @@ fn dispatch_request(state: &ServerState, request: Request) -> Response {
             return Response::failure(id, "unauthorized", "valid auth token required");
         }
     }
-    match request.op.as_str() {
-        "plan" | "graph" | "requires" => match ops::dispatch_read_only(
+    let result = match request.op.as_str() {
+        "plan" | "graph" | "requires" => ops::dispatch_read_only(
             &state.manifest_path,
             &state.workspace,
             &request.op,
             request.params,
-        ) {
-            Ok(result) => Response::success(id, result),
-            Err(error) => Response::failure(id, error.kind(), error.to_string()),
-        },
-        "status" => match Workbench::open(
+        ),
+        "status" => Workbench::open(
             &state.manifest_path,
             &state.state_dir,
             Some(state.workspace.clone()),
-        ) {
-            Ok(mut fresh) => match ops::dispatch(&mut fresh, "status", request.params) {
-                Ok(result) => Response::success(id, result),
-                Err(error) => Response::failure(id, error.kind(), error.to_string()),
-            },
-            Err(error) => Response::failure(id, error.kind(), error.to_string()),
+        )
+        .and_then(|mut fresh| ops::dispatch(&mut fresh, "status", request.params)),
+        _ => match state.workbench.lock() {
+            Ok(mut guard) => ops::dispatch(&mut guard, &request.op, request.params),
+            Err(_) => return Response::failure(id, "poisoned", "workbench state lock poisoned"),
         },
-        _ => {
-            let mut guard = match state.workbench.lock() {
-                Ok(guard) => guard,
-                Err(_) => {
-                    return Response::failure(id, "poisoned", "workbench state lock poisoned")
-                }
-            };
-            match ops::dispatch(&mut guard, &request.op, request.params) {
-                Ok(result) => Response::success(id, result),
-                Err(error) => Response::failure(id, error.kind(), error.to_string()),
-            }
-        }
+    };
+    match result {
+        Ok(result) => Response::success(id, result),
+        Err(error) => Response::failure(id, error.kind(), error.to_string()),
     }
 }

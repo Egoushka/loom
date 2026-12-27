@@ -1,6 +1,7 @@
 use crate::args::{self, GlobalOptions};
-use crate::cli;
+use crate::commands;
 use crate::error::Result;
+use crate::render;
 use std::io::{self, BufRead, IsTerminal, Write};
 
 const CONSOLE_HELP: &str = "\
@@ -48,10 +49,10 @@ pub fn run(global: GlobalOptions, out: &mut dyn Write, err: &mut dyn Write) -> R
             _ => match args::parse(&tokens) {
                 Ok(mut cli) => {
                     cli.global = global.clone();
-                    code = cli::execute(cli, out, err);
+                    code = commands::run(&cli, out, err);
                 }
                 Err(error) => {
-                    let _ = writeln!(err, "error: {error}");
+                    render::write_error(err, &error);
                     code = 1;
                 }
             },

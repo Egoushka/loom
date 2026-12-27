@@ -1524,3 +1524,31 @@ fn daemon_status_and_plans_stay_responsive_while_a_run_holds_the_lock() {
     assert_eq!(status["jobs"]["running"], 0);
     assert_eq!(status["jobs"]["succeeded"], 1);
 }
+
+#[test]
+fn value_flags_accept_both_spellings() {
+    let parse = |line: &str| {
+        let tokens: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        format!("{:?}", loom::args::parse(&tokens).unwrap())
+    };
+    for (spaced, joined) in [
+        (
+            "--dir d --manifest m --workspace w --socket s --secrets-dir k --token-file t status",
+            "--dir=d --manifest=m --workspace=w --socket=s --secrets-dir=k --token-file=t status",
+        ),
+        (
+            "run a --sandbox none --timeout-ms 5 --job-id j --cpu-seconds 1 --memory-bytes 2",
+            "run a --sandbox=none --timeout-ms=5 --job-id=j --cpu-seconds=1 --memory-bytes=2",
+        ),
+        (
+            "run a --file-size-bytes 3 --open-files 4 --processes 5 --grant --no-cache --json",
+            "run a --file-size-bytes=3 --open-files=4 --processes=5 --grant --no-cache --json",
+        ),
+        (
+            "serve --socket s --token-file t",
+            "serve --socket=s --token-file=t",
+        ),
+    ] {
+        assert_eq!(parse(spaced), parse(joined), "{spaced}");
+    }
+}

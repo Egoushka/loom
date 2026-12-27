@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
+use crate::workbench::RunOptions;
 use std::path::PathBuf;
 use weft::sandbox::SandboxMode;
-use weft::scheduler::ResourceLimits;
 
 #[derive(Clone, Debug, Default)]
 pub struct GlobalOptions {
@@ -16,12 +16,7 @@ pub struct GlobalOptions {
 #[derive(Clone, Debug)]
 pub struct RunArgs {
     pub action: String,
-    pub sandbox: SandboxMode,
-    pub timeout_ms: Option<u64>,
-    pub cache: bool,
-    pub grant: bool,
-    pub job_id: Option<String>,
-    pub limits: ResourceLimits,
+    pub options: RunOptions,
     pub json: bool,
 }
 
@@ -81,7 +76,24 @@ pub struct Cli {
     pub command: Command,
 }
 
-fn take_value(tokens: &[String], index: &mut usize, flag: &str) -> Result<String> {
+/// Splits `--name=value`; any other token comes back whole.
+fn split_flag(token: &str) -> (&str, Option<&str>) {
+    match token.split_once('=') {
+        Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+        _ => (token, None),
+    }
+}
+
+/// A flag's value: the one attached with `=`, else the next token.
+fn take_value(
+    tokens: &[String],
+    index: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<String> {
+    if let Some(value) = inline {
+        return Ok(value.to_string());
+    }
     *index += 1;
     tokens
         .get(*index)
@@ -132,35 +144,16 @@ fn parse_socket_flag(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>)> {
     let mut index = 0;
     while index < rest.len() {
         let token = rest[index].as_str();
-        match token {
-            "--socket" => {
-                if socket.is_some() {
-                    return Err(Error::Invalid("--socket given more than once".into()));
-                }
-                socket = Some(PathBuf::from(take_value(rest, &mut index, "--socket")?));
-            }
-            other if other.starts_with("--socket=") => {
-                if socket.is_some() {
-                    return Err(Error::Invalid("--socket given more than once".into()));
-                }
-                socket = Some(PathBuf::from(&other["--socket=".len()..]));
-            }
-            "--token-file" => {
-                if token_file.is_some() {
-                    return Err(Error::Invalid("--token-file given more than once".into()));
-                }
-                token_file = Some(PathBuf::from(take_value(rest, &mut index, "--token-file")?));
-            }
-            other if other.starts_with("--token-file=") => {
-                if token_file.is_some() {
-                    return Err(Error::Invalid("--token-file given more than once".into()));
-                }
-                token_file = Some(PathBuf::from(&other["--token-file=".len()..]));
-            }
-            other => {
-                return Err(Error::Invalid(format!("unknown serve option {other:?}")));
-            }
+        let (name, inline) = split_flag(token);
+        let slot = match name {
+            "--socket" => &mut socket,
+            "--token-file" => &mut token_file,
+            _ => return Err(Error::Invalid(format!("unknown serve option {token:?}"))),
+        };
+        if slot.is_some() {
+            return Err(Error::Invalid(format!("{name} given more than once")));
         }
+        *slot = Some(take_value(rest, &mut index, name, inline)?.into());
         index += 1;
     }
     let socket = socket.ok_or_else(|| Error::Invalid("serve needs --socket PATH".into()))?;
@@ -169,110 +162,33 @@ fn parse_socket_flag(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>)> {
 
 fn parse_run(rest: &[String]) -> Result<RunArgs> {
     let mut action: Option<String> = None;
-    let mut sandbox = SandboxMode::Auto;
-    let mut timeout_ms = None;
-    let mut limits = ResourceLimits::default();
-    let mut cache = true;
-    let mut grant = false;
-    let mut job_id = None;
+    let mut options = RunOptions::default();
     let mut json = false;
     let mut index = 0;
     while index < rest.len() {
         let token = rest[index].as_str();
-        match token {
-            "--sandbox" => {
-                let value = take_value(rest, &mut index, "--sandbox")?;
-                sandbox = SandboxMode::parse(&value)?;
+        let (name, inline) = split_flag(token);
+        let mut value = || take_value(rest, &mut index, name, inline);
+        let positive = |value: String| parse_positive(&value, name).map(Some);
+        match name {
+            "--sandbox" => options.sandbox = SandboxMode::parse(&value()?)?,
+            "--timeout-ms" => options.timeout_ms = positive(value()?)?,
+            "--cpu-seconds" => options.limits.cpu_seconds = positive(value()?)?,
+            "--memory-bytes" => options.limits.memory_bytes = positive(value()?)?,
+            "--file-size-bytes" => options.limits.file_size_bytes = positive(value()?)?,
+            "--open-files" => options.limits.open_files = positive(value()?)?,
+            "--processes" => options.limits.processes = positive(value()?)?,
+            "--job-id" => options.job_id = Some(value()?),
+            "--no-cache" if inline.is_none() => options.cache = false,
+            "--grant" if inline.is_none() => options.grant = true,
+            "--json" if inline.is_none() => json = true,
+            _ if token.starts_with('-') => {
+                return Err(Error::Invalid(format!("unknown option {token:?}")));
             }
-            "--timeout-ms" => {
-                let value = take_value(rest, &mut index, "--timeout-ms")?;
-                let parsed: u64 = value.parse().map_err(|_| {
-                    Error::Invalid(format!("--timeout-ms must be an integer: {value:?}"))
-                })?;
-                if parsed == 0 {
-                    return Err(Error::Invalid("--timeout-ms must be positive".to_string()));
-                }
-                timeout_ms = Some(parsed);
-            }
-            "--cpu-seconds" => {
-                limits.cpu_seconds = Some(parse_positive(
-                    &take_value(rest, &mut index, "--cpu-seconds")?,
-                    "--cpu-seconds",
-                )?);
-            }
-            "--memory-bytes" => {
-                limits.memory_bytes = Some(parse_positive(
-                    &take_value(rest, &mut index, "--memory-bytes")?,
-                    "--memory-bytes",
-                )?);
-            }
-            "--file-size-bytes" => {
-                limits.file_size_bytes = Some(parse_positive(
-                    &take_value(rest, &mut index, "--file-size-bytes")?,
-                    "--file-size-bytes",
-                )?);
-            }
-            "--open-files" => {
-                limits.open_files = Some(parse_positive(
-                    &take_value(rest, &mut index, "--open-files")?,
-                    "--open-files",
-                )?);
-            }
-            "--processes" => {
-                limits.processes = Some(parse_positive(
-                    &take_value(rest, &mut index, "--processes")?,
-                    "--processes",
-                )?);
-            }
-            "--job-id" => {
-                job_id = Some(take_value(rest, &mut index, "--job-id")?);
-            }
-            "--no-cache" => cache = false,
-            "--grant" => grant = true,
-            "--json" => json = true,
-            other if other.starts_with("--sandbox=") => {
-                sandbox = SandboxMode::parse(&other["--sandbox=".len()..])?;
-            }
-            other if other.starts_with("--timeout-ms=") => {
-                let value = &other["--timeout-ms=".len()..];
-                let parsed: u64 = value.parse().map_err(|_| {
-                    Error::Invalid(format!("--timeout-ms must be an integer: {value:?}"))
-                })?;
-                if parsed == 0 {
-                    return Err(Error::Invalid("--timeout-ms must be positive".to_string()));
-                }
-                timeout_ms = Some(parsed);
-            }
-            other if other.starts_with("--job-id=") => {
-                job_id = Some(other["--job-id=".len()..].to_string());
-            }
-            other if other.starts_with("--cpu-seconds=") => {
-                let value = &other["--cpu-seconds=".len()..];
-                limits.cpu_seconds = Some(parse_positive(value, "--cpu-seconds")?);
-            }
-            other if other.starts_with("--memory-bytes=") => {
-                let value = &other["--memory-bytes=".len()..];
-                limits.memory_bytes = Some(parse_positive(value, "--memory-bytes")?);
-            }
-            other if other.starts_with("--file-size-bytes=") => {
-                let value = &other["--file-size-bytes=".len()..];
-                limits.file_size_bytes = Some(parse_positive(value, "--file-size-bytes")?);
-            }
-            other if other.starts_with("--open-files=") => {
-                let value = &other["--open-files=".len()..];
-                limits.open_files = Some(parse_positive(value, "--open-files")?);
-            }
-            other if other.starts_with("--processes=") => {
-                let value = &other["--processes=".len()..];
-                limits.processes = Some(parse_positive(value, "--processes")?);
-            }
-            other if other.starts_with('-') => {
-                return Err(Error::Invalid(format!("unknown option {other:?}")));
-            }
-            other => {
-                if action.replace(other.to_string()).is_some() {
+            _ => {
+                if action.replace(token.to_string()).is_some() {
                     return Err(Error::Invalid(format!(
-                        "expected one action, got an extra argument {other:?}"
+                        "expected one action, got an extra argument {token:?}"
                     )));
                 }
             }
@@ -282,12 +198,7 @@ fn parse_run(rest: &[String]) -> Result<RunArgs> {
     let action = action.ok_or_else(|| Error::Invalid("missing action".to_string()))?;
     Ok(RunArgs {
         action,
-        sandbox,
-        timeout_ms,
-        cache,
-        grant,
-        job_id,
-        limits,
+        options,
         json,
     })
 }
@@ -346,69 +257,28 @@ pub fn parse(tokens: &[String]) -> Result<Cli> {
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].as_str();
-        match token {
-            "--dir" => {
-                global.dir = Some(PathBuf::from(take_value(tokens, &mut index, "--dir")?));
-            }
-            "--manifest" => {
-                global.manifest =
-                    Some(PathBuf::from(take_value(tokens, &mut index, "--manifest")?));
-            }
-            "--workspace" => {
-                global.workspace = Some(PathBuf::from(take_value(
-                    tokens,
-                    &mut index,
-                    "--workspace",
-                )?));
-            }
-            "--socket" => {
-                global.socket = Some(PathBuf::from(take_value(tokens, &mut index, "--socket")?));
-            }
-            "--secrets-dir" => {
-                global.secrets_dir = Some(PathBuf::from(take_value(
-                    tokens,
-                    &mut index,
-                    "--secrets-dir",
-                )?));
-            }
-            "--token-file" => {
-                global.token_file = Some(PathBuf::from(take_value(
-                    tokens,
-                    &mut index,
-                    "--token-file",
-                )?));
-            }
-            other if other.starts_with("--dir=") => {
-                global.dir = Some(PathBuf::from(&other["--dir=".len()..]));
-            }
-            other if other.starts_with("--manifest=") => {
-                global.manifest = Some(PathBuf::from(&other["--manifest=".len()..]));
-            }
-            other if other.starts_with("--workspace=") => {
-                global.workspace = Some(PathBuf::from(&other["--workspace=".len()..]));
-            }
-            other if other.starts_with("--socket=") => {
-                global.socket = Some(PathBuf::from(&other["--socket=".len()..]));
-            }
-            other if other.starts_with("--secrets-dir=") => {
-                global.secrets_dir = Some(PathBuf::from(&other["--secrets-dir=".len()..]));
-            }
-            other if other.starts_with("--token-file=") => {
-                global.token_file = Some(PathBuf::from(&other["--token-file=".len()..]));
-            }
-            "-h" | "--help" => {
+        let (name, inline) = split_flag(token);
+        let slot = match name {
+            "--dir" => &mut global.dir,
+            "--manifest" => &mut global.manifest,
+            "--workspace" => &mut global.workspace,
+            "--socket" => &mut global.socket,
+            "--secrets-dir" => &mut global.secrets_dir,
+            "--token-file" => &mut global.token_file,
+            "-h" | "--help" if inline.is_none() => {
                 return Ok(Cli {
                     global,
                     command: Command::Help,
                 });
             }
-            other if other.starts_with('-') => {
+            _ if token.starts_with('-') => {
                 return Err(Error::Invalid(format!(
-                    "unknown global option {other:?}; global options are --dir, --manifest, --workspace, --socket, --secrets-dir"
+                    "unknown global option {token:?}; global options are --dir, --manifest, --workspace, --socket, --secrets-dir"
                 )));
             }
             _ => break,
-        }
+        };
+        *slot = Some(take_value(tokens, &mut index, name, inline)?.into());
         index += 1;
     }
     let Some(name) = tokens.get(index) else {

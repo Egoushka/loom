@@ -5,16 +5,14 @@
 //! deterministic dependency-first order. The aggregate graph digest binds the
 //! root action and every node's action name and content key.
 
-use crate::action::{action_key, key_fields, ActionPlan};
-use crate::canonical::canonical_json;
+use crate::action::ActionPlan;
+use crate::canonical::digest;
 use crate::error::{Error, Result};
 use crate::manifest::{Action, Manifest};
-use crate::tree::digest_tree;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::Path;
-use weft::hash::sha256_hex;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -56,16 +54,7 @@ fn visit(
     }
     visiting.remove(name);
     visited.insert(name.to_string());
-    let (entries, tree) = digest_tree(root, &action.inputs)?;
-    let fields = key_fields(manifest, action, &tree);
-    let key = action_key(&fields)?;
-    order.push(ActionPlan {
-        action: action.clone(),
-        entries,
-        tree,
-        key_fields: fields,
-        key,
-    });
+    order.push(ActionPlan::of(manifest, action, root)?);
     Ok(())
 }
 
@@ -104,8 +93,5 @@ pub fn graph_digest(root: &str, nodes: &[GraphDigestNode]) -> Result<String> {
         "nodes": nodes,
         "root": root,
     });
-    Ok(format!(
-        "sha256:{}",
-        sha256_hex(canonical_json(&body)?.as_bytes())
-    ))
+    digest(&body)
 }

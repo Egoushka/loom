@@ -1,14 +1,12 @@
-use crate::canonical::canonical_json;
+use crate::canonical::{digest, sha256_ref};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 use weft::cas::Cas;
-use weft::hash::sha256_hex;
 
 pub const VCS_DIRS: &[&str] = &[".git", ".hg", ".svn"];
 
@@ -135,7 +133,7 @@ pub fn tree_entries(root: &Path, patterns: &[String]) -> Result<Vec<TreeEntry>> 
             relative.clone(),
             TreeEntry {
                 path: relative,
-                hash: format!("sha256:{}", sha256_hex(&bytes)),
+                hash: sha256_ref(&bytes),
                 size: bytes.len() as u64,
                 executable,
             },
@@ -146,10 +144,7 @@ pub fn tree_entries(root: &Path, patterns: &[String]) -> Result<Vec<TreeEntry>> 
 
 pub fn tree_digest(entries: &[TreeEntry]) -> Result<String> {
     let value = serde_json::to_value(entries)?;
-    Ok(format!(
-        "sha256:{}",
-        sha256_hex(canonical_json(&value)?.as_bytes())
-    ))
+    digest(&value)
 }
 
 pub fn digest_tree(root: &Path, patterns: &[String]) -> Result<(Vec<TreeEntry>, String)> {
@@ -192,7 +187,7 @@ pub fn restore_outputs(cas: &Cas, workspace: &Path, entries: &[TreeEntry]) -> Re
         let bytes = cas
             .get(&entry.hash)
             .map_err(|error| Error::Proof(format!("missing output {}: {error}", entry.hash)))?;
-        let actual = format!("sha256:{}", sha256_hex(&bytes));
+        let actual = sha256_ref(&bytes);
         if actual != entry.hash || bytes.len() as u64 != entry.size {
             return Err(Error::Proof(format!(
                 "cached output {} does not match its digest",
@@ -213,8 +208,4 @@ pub fn restore_outputs(cas: &Cas, workspace: &Path, entries: &[TreeEntry]) -> Re
         fs::rename(&temp, &target)?;
     }
     Ok(())
-}
-
-pub fn value_size(entries: &[TreeEntry]) -> Value {
-    serde_json::json!(entries.iter().map(|entry| entry.size).sum::<u64>())
 }

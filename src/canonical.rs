@@ -7,6 +7,7 @@
 
 use crate::error::{Error, Result};
 use serde_json::{Number, Value};
+use weft::hash::sha256_hex;
 
 pub fn canonical_json(value: &Value) -> Result<String> {
     let mut out = String::new();
@@ -14,8 +15,14 @@ pub fn canonical_json(value: &Value) -> Result<String> {
     Ok(out)
 }
 
-pub fn canonical_bytes(value: &Value) -> Result<Vec<u8>> {
-    Ok(canonical_json(value)?.into_bytes())
+/// `sha256:<hex>` of raw bytes, the reference form used across records.
+pub fn sha256_ref(bytes: &[u8]) -> String {
+    format!("sha256:{}", sha256_hex(bytes))
+}
+
+/// Digest of a value's canonical JSON.
+pub fn digest(value: &Value) -> Result<String> {
+    Ok(sha256_ref(canonical_json(value)?.as_bytes()))
 }
 
 fn write_value(value: &Value, out: &mut String) -> Result<()> {
