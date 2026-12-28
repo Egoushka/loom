@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use walkdir::os::unix::MetadataExt as _;
 use walkdir::WalkDir;
 use weft::cas::Cas;
 
@@ -128,7 +129,7 @@ pub fn tree_entries(root: &Path, patterns: &[String]) -> Result<Vec<TreeEntry>> 
             .metadata()
             .map_err(|error| Error::Tree(error.to_string()))?;
         let bytes = fs::read(entry.path())?;
-        let executable = metadata.permissions().mode() & 0o111 != 0;
+        let executable = metadata.mode() & 0o111 != 0;
         found.insert(
             relative.clone(),
             TreeEntry {
